@@ -1,8 +1,9 @@
-import time
+import os
 import requests
 import pyotp
 import yfinance as yf
 import pandas as pd
+from datetime import datetime
 
 INDEX_CONFIG = {
     "NIFTY": {"yf": "^NSEI", "lot": 65, "step": 50, "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
@@ -11,6 +12,8 @@ INDEX_CONFIG = {
     "MIDCPNIFTY": {"yf": "^NSEMDCP50", "lot": 120, "step": 25, "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
     "SENSEX": {"yf": "^BSESN", "lot": 20, "step": 100, "target_rs": 1600, "sl_rs": 800, "exch": "BFO"},
 }
+
+LOG_FILE = "trades_log.csv"
 
 def calc_rsi(series, period=14):
     delta = series.diff()
@@ -38,7 +41,6 @@ def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
     ema21 = float(df["EMA_21"].iloc[-1])
     rsi = round(float(df["RSI"].iloc[-1]), 2)
 
-    # First 5-min candle range of today
     today_str = df.index[-1].strftime("%Y-%m-%d")
     today_df = df[df.index.strftime("%Y-%m-%d") == today_str]
     orb_high = round(float(today_df["High"].iloc[0]), 2) if not today_df.empty else curr_price
@@ -46,7 +48,7 @@ def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
 
     atm_strike = round(curr_price / cfg["step"]) * cfg["step"]
 
-    signal = "WAIT (No Clear Trend)"
+    signal = "WAIT"
     side = None
     if curr_price > orb_high and ema9 > ema21 and 55 <= rsi <= 72:
         signal = f"BUY {atm_strike} CE"
@@ -62,6 +64,49 @@ def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
         "rsi": rsi, "atm_strike": atm_strike,
         "signal": signal, "side": side, "exch": cfg["exch"]
     }
+
+def load_trades():
+    cols = ["Date", "Time", "Mode", "Index", "Contract", "Side", "Qty", "Entry_Spot", "Exit_Spot", "Target_Pts", "SL_Pts", "PnL_Rs", "Status"]
+    if os.path.exists(LOG_FILE):
+        try:
+            return pd.read_csv(LOG_FILE)
+        except Exception:
+            pass
+    return pd.DataFrame(columns=cols)
+
+def save_trades(df):
+    df.to_csv(LOG_FILE, index=False)
+
+def update_open_paper_trades(spot_map):
+    """Open paper trades ka live spot ke hisaab se P&L, Target aur SL update karta hai."""
+    df = load_trades()
+    if df.empty:
+        return df
+    changed = False
+    for i, row in df.iterrows():
+        if row["Status"] == "OPEN":
+            idx_name = row["Index"]
+            curr_spot = spot_map.get(idx_name)
+            if not curr_spot:
+                continue
+            entry_spot = float(row["Entry_Spot"])
+            # ATM Option Delta ~ 0.50 approximation for paper tracking
+            spot_move = (curr_spot - entry_spot) if row["Side"] == "CE" else (entry_spot - curr_spot)
+            opt_pts_move = round(spot_move * 0.52, 2)
+            pnl = round(opt_pts_move * int(row["Qty"]), 2)
+            df.at[i, "Exit_Spot"] = curr_spot
+            df.at[i, "PnL_Rs"] = pnl
+
+            if opt_pts_move >= float(row["Target_Pts"]):
+                df.at[i, "Status"] = "TARGET HIT ✅"
+                df.at[i, "PnL_Rs"] = round(float(row["Target_Pts"]) * int(row["Qty"]), 2)
+            elif opt_pts_move <= -float(row["SL_Pts"]):
+                df.at[i, "Status"] = "SL HIT ❌"
+                df.at[i, "PnL_Rs"] = round(-float(row["SL_Pts"]) * int(row["Qty"]), 2)
+            changed = True
+    if changed:
+        save_trades(df)
+    return df
 
 def angel_login(api_key, client_id, pin, totp_secret):
     if not all([api_key, client_id, pin, totp_secret]):
@@ -83,22 +128,13 @@ def angel_login(api_key, client_id, pin, totp_secret):
         pass
     return None
 
-def place_angel_option_order(headers, exch, trading_symbol, symbol_token, qty, txn_type="BUY"):
-    """Angel One SmartAPI par live market order place karta hai."""
-    url = "https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/placeOrder"
-    payload = {
-        "variety": "NORMAL",
-        "tradingsymbol": trading_symbol,
-        "symboltoken": symbol_token,
-        "transactiontype": txn_type,
-        "exchange": exch,
-        "ordertype": "MARKET",
-        "producttype": "INTRADAY",
-        "duration": "DAY",
-        "quantity": str(qty)
-    }
+def fetch_angel_positions_and_trades(headers):
+    """Angel One account ke real aaj ke positions aur P&L fetch karta hai."""
     try:
-        res = requests.post(url, json=payload, headers=headers, timeout=8).json()
-        return res
+        pos_url = "https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/getPosition"
+        res = requests.get(pos_url, headers=headers, timeout=8).json()
+        if res.get("status") and res.get("data"):
+            return res["data"], None
+        return [], "Aaj Angel One mein koi F&O position nahi hai."
     except Exception as e:
-        return {"status": False, "message": str(e)}
+        return None, str(e)
