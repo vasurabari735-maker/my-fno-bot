@@ -3,7 +3,6 @@ import requests
 import pyotp
 import yfinance as yf
 import pandas as pd
-from datetime import datetime
 
 INDEX_CONFIG = {
     "NIFTY": {"yf": "^NSEI", "lot": 65, "step": 50, "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
@@ -78,7 +77,6 @@ def save_trades(df):
     df.to_csv(LOG_FILE, index=False)
 
 def update_open_paper_trades(spot_map):
-    """Open paper trades ka live spot ke hisaab se P&L, Target aur SL update karta hai."""
     df = load_trades()
     if df.empty:
         return df
@@ -90,7 +88,6 @@ def update_open_paper_trades(spot_map):
             if not curr_spot:
                 continue
             entry_spot = float(row["Entry_Spot"])
-            # ATM Option Delta ~ 0.50 approximation for paper tracking
             spot_move = (curr_spot - entry_spot) if row["Side"] == "CE" else (entry_spot - curr_spot)
             opt_pts_move = round(spot_move * 0.52, 2)
             pnl = round(opt_pts_move * int(row["Qty"]), 2)
@@ -129,7 +126,6 @@ def angel_login(api_key, client_id, pin, totp_secret):
     return None
 
 def fetch_angel_positions_and_trades(headers):
-    """Angel One account ke real aaj ke positions aur P&L fetch karta hai."""
     try:
         pos_url = "https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/getPosition"
         res = requests.get(pos_url, headers=headers, timeout=8).json()
