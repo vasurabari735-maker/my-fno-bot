@@ -49,11 +49,11 @@ def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
     curr_price = round(float(df["Close"].iloc[-1]), 2)
     ema9 = float(df["EMA_9"].iloc[-1])
     ema21 = float(df["EMA_21"].iloc[-1])
-    prev_ema9 = float(df["EMA_9"].iloc[-2])
-    prev_ema21 = float(df["EMA_21"].iloc[-2])
+    # Pichli 3 candles ka EMA check (taaki 1-2 min yfinance delay mein entry miss na ho)
+    ema9_3ago = float(df["EMA_9"].iloc[-4])
+    ema21_3ago = float(df["EMA_21"].iloc[-4])
     rsi = round(float(df["RSI"].iloc[-1]), 2)
 
-    # Pichli 3 candles ka High/Low (15-min range breakout ke liye)
     recent_high = round(float(df["High"].iloc[-4:-1].max()), 2)
     recent_low = round(float(df["Low"].iloc[-4:-1].min()), 2)
 
@@ -74,11 +74,11 @@ def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
     elif curr_price < orb_low and ema9 < ema21 and 28 <= rsi <= 45:
         signal = f"BUY {atm_strike} PE (ORB)"
         side = "PE"
-    # Setup 2: Fresh 9/21 EMA Crossover + 15-min Breakout
-    elif prev_ema9 <= prev_ema21 and ema9 > ema21 and curr_price > recent_high and 56 <= rsi <= 70:
+    # Setup 2: Recent 9/21 EMA Crossover (last 3 candles) + 15-min Breakout
+    elif ema9_3ago <= ema21_3ago and ema9 > ema21 and curr_price > recent_high and 56 <= rsi <= 70:
         signal = f"BUY {atm_strike} CE (EMA Cross)"
         side = "CE"
-    elif prev_ema9 >= prev_ema21 and ema9 < ema21 and curr_price < recent_low and 30 <= rsi <= 44:
+    elif ema9_3ago >= ema21_3ago and ema9 < ema21 and curr_price < recent_low and 30 <= rsi <= 44:
         signal = f"BUY {atm_strike} PE (EMA Cross)"
         side = "PE"
 
