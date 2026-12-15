@@ -1,190 +1,177 @@
 import os
+import time
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import requests
-import pyotp
-import yfinance as yf
 import pandas as pd
+from datetime import datetime, timezone, timedelta
+from bot_engine import (
+    INDEX_CONFIG, scan_index_momentum, load_trades, save_trades,
+    update_open_paper_trades, send_telegram_alert
+)
 
-INDEX_CONFIG = {
-    "NIFTY": {"yf": "^NSEI", "lot": 65, "step": 50, "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
-    "BANKNIFTY": {"yf": "^NSEBANK", "lot": 30, "step": 100, "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
-    "FINNIFTY": {"yf": "NIFTY_FIN_SERVICE.NS", "lot": 60, "step": 50, "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
-    "MIDCPNIFTY": {"yf": "^NSEMDCP50", "lot": 120, "step": 25, "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
-    "SENSEX": {"yf": "^BSESN", "lot": 20, "step": 100, "target_rs": 1600, "sl_rs": 800, "exch": "BFO"},
-}
+TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TG_CHAT_ID = str(os.environ.get("TELEGRAM_CHAT_ID", "")).strip()
+DAILY_TARGET = float(os.environ.get("DAILY_TARGET", "1600"))
+DAILY_MAX_LOSS = float(os.environ.get("DAILY_MAX_LOSS", "1200"))
+MAX_TRADES = int(os.environ.get("MAX_TRADES_DAY", "3"))
 
-LOG_FILE = "trades_log.csv"
+IST = timezone(timedelta(hours=5, minutes=30))
+bot_running = True
+last_update_id = None
+taken_contracts_today = {}
 
-def send_telegram_alert(token, chat_id, message):
-    if not token or not chat_id:
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        pass
+
+def start_health_server():
+    port = int(os.environ.get("PORT", "10000"))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server.serve_forever()
+
+def get_ist_now():
+    return datetime.now(IST)
+
+def is_scan_window(now_ist):
+    if now_ist.weekday() >= 5:
         return False
-    url = f"https://api.telegram.org/bot{token.strip()}/sendMessage"
-    payload = {"chat_id": str(chat_id).strip(), "text": message, "parse_mode": "Markdown"}
+    mins = now_ist.hour * 60 + now_ist.minute
+    return (9 * 60 + 30) <= mins <= (15 * 60 + 25)
+
+def can_take_new_entry(now_ist):
+    mins = now_ist.hour * 60 + now_ist.minute
+    return (9 * 60 + 30) <= mins <= (15 * 60 + 0)
+
+def check_telegram_commands():
+    global bot_running, last_update_id
+    if not TG_TOKEN:
+        return
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates"
+    params = {"timeout": 2}
+    if last_update_id is not None:
+        params["offset"] = last_update_id + 1
     try:
-        r = requests.post(url, json=payload, timeout=6)
-        return r.status_code == 200
-    except Exception:
-        return False
+        res = requests.get(url, params=params, timeout=5).json()
+        for item in res.get("result", []):
+            last_update_id = item["update_id"]
+            msg = item.get("message", {})
+            chat_id = str(msg.get("chat", {}).get("id", ""))
+            text = msg.get("text", "").strip().lower()
 
-def calc_rsi(series, period=14):
-    delta = series.diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-    rs = gain / loss
-    return 100 - (100 / (1 + rs))
-
-def calc_intraday_vwap(today_df):
-    """Aaj ke intraday session ka VWAP nikalta hai (Volume 0 hone par Typical Price mean fallback)."""
-    tp = (today_df["High"] + today_df["Low"] + today_df["Close"]) / 3.0
-    vol_sum = today_df["Volume"].sum() if "Volume" in today_df.columns else 0
-    if vol_sum > 0:
-        vwap_series = (tp * today_df["Volume"]).cumsum() / today_df["Volume"].cumsum()
-    else:
-        vwap_series = tp.expanding().mean()
-    return round(float(vwap_series.iloc[-1]), 2)
-
-def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
-    cfg = INDEX_CONFIG[index_name]
-    lot = cfg["lot"]
-    req_pts = round(target_rs / lot, 2)
-    sl_pts = round(sl_rs / lot, 2)
-
-    df = yf.Ticker(cfg["yf"]).history(period="2d", interval="5m")
-    if df.empty or len(df) < 15:
-        return None
-
-    df["RSI"] = calc_rsi(df["Close"], 14)
-    df["EMA_9"] = df["Close"].ewm(span=9, adjust=False).mean()
-    df["EMA_21"] = df["Close"].ewm(span=21, adjust=False).mean()
-
-    curr_price = round(float(df["Close"].iloc[-1]), 2)
-    ema9 = float(df["EMA_9"].iloc[-1])
-    ema21 = float(df["EMA_21"].iloc[-1])
-    ema9_3ago = float(df["EMA_9"].iloc[-4])
-    ema21_3ago = float(df["EMA_21"].iloc[-4])
-    rsi = round(float(df["RSI"].iloc[-1]), 2)
-
-    recent_high = round(float(df["High"].iloc[-4:-1].max()), 2)
-    recent_low = round(float(df["Low"].iloc[-4:-1].min()), 2)
-
-    today_str = df.index[-1].strftime("%Y-%m-%d")
-    today_df = df[df.index.strftime("%Y-%m-%d") == today_str]
-
-    # 15-Minute ORB (9:15 AM - 9:30 AM ki pehli 3 candles)
-    if len(today_df) >= 3:
-        orb_df = today_df.iloc[:3]
-        orb_high = round(float(orb_df["High"].max()), 2)
-        orb_low = round(float(orb_df["Low"].min()), 2)
-        orb_ready = True
-    else:
-        orb_high = round(float(today_df["High"].max()), 2) if not today_df.empty else curr_price
-        orb_low = round(float(today_df["Low"].min()), 2) if not today_df.empty else curr_price
-        orb_ready = False
-
-    vwap = calc_intraday_vwap(today_df) if not today_df.empty else curr_price
-
-    # Dead-range check (0.08% se 0.65% ke beech valid ORB range)
-    orb_range_pct = ((orb_high - orb_low) / curr_price) * 100 if curr_price > 0 else 0
-    valid_orb_range = orb_ready and (0.08 <= orb_range_pct <= 0.65)
-
-    atm_strike = round(curr_price / cfg["step"]) * cfg["step"]
-
-    signal = "WAIT"
-    side = None
-
-    # Setup 1: 15-Min ORB Breakout + VWAP + 9/21 EMA + RSI
-    if valid_orb_range and curr_price > orb_high and curr_price > vwap and ema9 > ema21 and 55 <= rsi <= 72:
-        signal = f"BUY {atm_strike} CE (15m ORB+VWAP)"
-        side = "CE"
-    elif valid_orb_range and curr_price < orb_low and curr_price < vwap and ema9 < ema21 and 28 <= rsi <= 45:
-        signal = f"BUY {atm_strike} PE (15m ORB+VWAP)"
-        side = "PE"
-    # Setup 2: Fresh 9/21 EMA Crossover + 15-Min Breakout + VWAP
-    elif ema9_3ago <= ema21_3ago and ema9 > ema21 and curr_price > recent_high and curr_price > vwap and 56 <= rsi <= 70:
-        signal = f"BUY {atm_strike} CE (EMA+VWAP)"
-        side = "CE"
-    elif ema9_3ago >= ema21_3ago and ema9 < ema21 and curr_price < recent_low and curr_price < vwap and 30 <= rsi <= 44:
-        signal = f"BUY {atm_strike} PE (EMA+VWAP)"
-        side = "PE"
-
-    return {
-        "index": index_name, "spot": curr_price, "lot": lot,
-        "req_pts": req_pts, "sl_pts": sl_pts,
-        "orb_high": orb_high, "orb_low": orb_low, "vwap": vwap,
-        "rsi": rsi, "atm_strike": atm_strike,
-        "signal": signal, "side": side, "exch": cfg["exch"]
-    }
-
-def load_trades():
-    cols = ["Date", "Time", "Mode", "Index", "Contract", "Side", "Qty", "Entry_Spot", "Exit_Spot", "Target_Pts", "SL_Pts", "PnL_Rs", "Status"]
-    if os.path.exists(LOG_FILE):
-        try:
-            return pd.read_csv(LOG_FILE)
-        except Exception:
-            pass
-    return pd.DataFrame(columns=cols)
-
-def save_trades(df):
-    df.to_csv(LOG_FILE, index=False)
-
-def update_open_paper_trades(spot_map, tg_token="", tg_chat=""):
-    df = load_trades()
-    if df.empty:
-        return df
-    changed = False
-    for i, row in df.iterrows():
-        if row["Status"] == "OPEN":
-            idx_name = row["Index"]
-            curr_spot = spot_map.get(idx_name)
-            if not curr_spot:
+            if chat_id != TG_CHAT_ID:
                 continue
-            entry_spot = float(row["Entry_Spot"])
-            spot_move = (curr_spot - entry_spot) if row["Side"] == "CE" else (entry_spot - curr_spot)
-            opt_pts_move = round(spot_move * 0.52, 2)
-            pnl = round(opt_pts_move * int(row["Qty"]), 2)
-            df.at[i, "Exit_Spot"] = curr_spot
-            df.at[i, "PnL_Rs"] = pnl
 
-            if opt_pts_move >= float(row["Target_Pts"]):
-                final_pnl = round(float(row["Target_Pts"]) * int(row["Qty"]), 2)
-                df.at[i, "Status"] = "TARGET HIT ✅"
-                df.at[i, "PnL_Rs"] = final_pnl
-                send_telegram_alert(tg_token, tg_chat, f"🎯 *TARGET HIT!* ✅\nIndex: *{idx_name} {row['Contract']}*\nProfit: *+₹{final_pnl}*")
-            elif opt_pts_move <= -float(row["SL_Pts"]):
-                final_loss = round(-float(row["SL_Pts"]) * int(row["Qty"]), 2)
-                df.at[i, "Status"] = "SL HIT ❌"
-                df.at[i, "PnL_Rs"] = final_loss
-                send_telegram_alert(tg_token, tg_chat, f"🛑 *STOP-LOSS HIT!* ❌\nIndex: *{idx_name} {row['Contract']}*\nLoss: *₹{final_loss}*")
-            changed = True
-    if changed:
-        save_trades(df)
-    return df
-
-def angel_login(api_key, client_id, pin, totp_secret):
-    if not all([api_key, client_id, pin, totp_secret]):
-        return None
-    try:
-        totp = pyotp.TOTP(totp_secret.strip()).now()
-        headers = {
-            "Content-Type": "application/json", "Accept": "application/json",
-            "X-UserType": "USER", "X-SourceID": "WEB",
-            "X-ClientLocalIP": "127.0.0.1", "X-ClientPublicIP": "127.0.0.1",
-            "X-MACAddress": "00:00:00:00:00:00", "X-PrivateKey": api_key.strip()
-        }
-        url = "https://apiconnect.angelone.in/rest/auth/angelbroking/user/v1/loginByPassword"
-        res = requests.post(url, json={"clientcode": client_id.strip(), "password": pin.strip(), "totp": totp}, headers=headers, timeout=6).json()
-        if res.get("status"):
-            headers["Authorization"] = f"Bearer {res['data']['jwtToken']}"
-            return headers
+            if text == "/startbot":
+                bot_running = True
+                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "▶️ *Background Bot STARTED!* (15m ORB + VWAP Mode)")
+            elif text == "/stopbot":
+                bot_running = False
+                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "🛑 *Background Bot STOPPED!*")
+            elif text == "/exitall":
+                df = load_trades()
+                if not df.empty and "OPEN" in df["Status"].values:
+                    df.loc[df["Status"] == "OPEN", "Status"] = "MANUAL EXIT"
+                    save_trades(df)
+                    send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "🔴 *Sabhi OPEN trades close kar diye gaye hain!*")
+                else:
+                    send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "ℹ️ Abhi koi OPEN trade nahi hai.")
+            elif text == "/status":
+                df = load_trades()
+                today_s = get_ist_now().strftime("%Y-%m-%d")
+                t_df = df[df["Date"] == today_s] if not df.empty else pd.DataFrame()
+                t_pnl = round(float(t_df["PnL_Rs"].sum()), 2) if not t_df.empty else 0.0
+                open_n = len(t_df[t_df["Status"] == "OPEN"]) if not t_df.empty else 0
+                status_txt = (
+                    f"📊 *F&O Bot Live Status*\n"
+                    f"State: *{'🟢 ACTIVE' if bot_running else '🔴 PAUSED'}*\n"
+                    f"Strategy: *15m ORB + VWAP*\n"
+                    f"Today's P&L: *₹{t_pnl:+,.0f}*\n"
+                    f"Today's Trades: *{len(t_df)} / {MAX_TRADES}* (Open: {open_n})"
+                )
+                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, status_txt)
     except Exception:
         pass
-    return None
 
-def fetch_angel_positions_and_trades(headers):
-    try:
-        pos_url = "https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/getPosition"
-        res = requests.get(pos_url, headers=headers, timeout=8).json()
-        if res.get("status") and res.get("data"):
-            return res["data"], None
-        return [], "Aaj Angel One mein koi F&O position nahi hai."
-    except Exception as e:
-        return None, str(e)
+def run_worker():
+    global bot_running
+    threading.Thread(target=start_health_server, daemon=True).start()
+    print("🚀 24/7 Telegram F&O Background Worker (15m ORB + VWAP) Started...")
+
+    while True:
+        check_telegram_commands()
+        now_ist = get_ist_now()
+        today_str = now_ist.strftime("%Y-%m-%d")
+        if today_str not in taken_contracts_today:
+            taken_contracts_today.clear()
+            taken_contracts_today[today_str] = set()
+
+        if bot_running and is_scan_window(now_ist):
+            spot_map, active_signals = {}, []
+            # High-liquidity indices focus (SEBI rules ke baad best liquidity)
+            for idx_name in ["NIFTY", "SENSEX", "BANKNIFTY"]:
+                res = scan_index_momentum(idx_name, target_rs=DAILY_TARGET, sl_rs=int(DAILY_TARGET / 2))
+                if res:
+                    spot_map[idx_name] = res["spot"]
+                    if res["side"]:
+                        active_signals.append(res)
+
+            trades_df = update_open_paper_trades(spot_map, TG_TOKEN, TG_CHAT_ID)
+            today_df = trades_df[trades_df["Date"] == today_str] if not trades_df.empty else pd.DataFrame()
+            today_pnl = round(float(today_df["PnL_Rs"].sum()), 2) if not today_df.empty else 0.0
+            open_count = len(today_df[today_df["Status"] == "OPEN"]) if not today_df.empty else 0
+
+            if now_ist.hour == 15 and now_ist.minute >= 20 and open_count > 0:
+                trades_df.loc[(trades_df["Date"] == today_str) & (trades_df["Status"] == "OPEN"), "Status"] = "EOD EXIT 🕒"
+                save_trades(trades_df)
+                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, f"🕒 *3:20 PM EOD AUTO-EXIT!* Aaj ka final P&L: *₹{today_pnl:+,.0f}*")
+            elif today_pnl <= -DAILY_MAX_LOSS:
+                bot_running = False
+                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, f"🚨 *MAX LOSS KILL-SWITCH!* Loss ₹{today_pnl} hit. Bot aaj ke liye band.")
+            elif today_pnl >= DAILY_TARGET:
+                bot_running = False
+                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, f"🎉 *DAILY TARGET HIT!* Profit +₹{today_pnl}. Bot aaj ke liye lock.")
+            elif can_take_new_entry(now_ist) and active_signals and open_count == 0 and len(today_df) < MAX_TRADES:
+                for sig in active_signals:
+                    contract_key = f"{sig['index']} {sig['atm_strike']} {sig['side']}"
+                    if contract_key not in taken_contracts_today[today_str]:
+                        taken_contracts_today[today_str].add(contract_key)
+                        new_row = pd.DataFrame([{
+                            "Date": today_str, "Time": now_ist.strftime("%H:%M:%S"),
+                            "Mode": "Paper-BG", "Index": sig["index"],
+                            "Contract": f"{sig['atm_strike']} {sig['side']}",
+                            "Side": sig["side"], "Qty": sig["lot"],
+                            "Entry_Spot": sig["spot"], "Exit_Spot": sig["spot"],
+                            "Target_Pts": sig["req_pts"], "SL_Pts": sig["sl_pts"],
+                            "PnL_Rs": 0.0, "Status": "OPEN"
+                        }])
+                        trades_df = pd.concat([trades_df, new_row], ignore_index=True)
+                        save_trades(trades_df)
+
+                        msg = (
+                            f"⚡ *AUTO TRADE ENTRY (Paper)*\n"
+                            f"Setup: *{sig['signal']}*\n"
+                            f"Spot: `{sig['spot']}` | VWAP: `{sig['vwap']}`\n"
+                            f"Lot: `{sig['lot']}` | RSI: `{sig['rsi']}`\n"
+                            f"🎯 Target: `+{sig['req_pts']} pts` (₹{int(DAILY_TARGET)})\n"
+                            f"🛡️ SL: `-{sig['sl_pts']} pts` (₹{int(DAILY_TARGET/2)})"
+                        )
+                        send_telegram_alert(TG_TOKEN, TG_CHAT_ID, msg)
+                        break
+
+        time.sleep(45)
+
+if __name__ == "__main__":
+    run_worker()
