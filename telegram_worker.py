@@ -1,5 +1,7 @@
 import os
 import time
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import requests
 import pandas as pd
 from datetime import datetime, timezone, timedelta
@@ -18,17 +20,30 @@ IST = timezone(timedelta(hours=5, minutes=30))
 bot_running = True
 last_update_id = None
 
+# Render Free Web Service ke liye dummy health-check server
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"FnO Telegram Bot Running")
+    def log_message(self, format, *args):
+        pass
+
+def start_health_server():
+    port = int(os.environ.get("PORT", "10000"))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server.serve_forever()
+
 def get_ist_now():
     return datetime.now(IST)
 
 def is_market_open(now_ist):
-    if now_ist.weekday() >= 5:  # Sat/Sun band
+    if now_ist.weekday() >= 5:
         return False
     mins = now_ist.hour * 60 + now_ist.minute
-    return (9 * 60 + 20) <= mins <= (15 * 60 + 15)  # 9:20 AM to 3:15 PM IST
+    return (9 * 60 + 20) <= mins <= (15 * 60 + 15)
 
 def check_telegram_commands():
-    """Telegram chat se /startbot, /stopbot, /status, /exitall commands padhta hai."""
     global bot_running, last_update_id
     if not TG_TOKEN:
         return
@@ -49,7 +64,7 @@ def check_telegram_commands():
 
             if text == "/startbot":
                 bot_running = True
-                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "▶️ *Background Bot STARTED!* Har 1 min market scan chalu hai.")
+                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "▶️ *Background Bot STARTED!* (1 Trade at a time mode)")
             elif text == "/stopbot":
                 bot_running = False
                 send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "🛑 *Background Bot STOPPED!*")
@@ -79,10 +94,11 @@ def check_telegram_commands():
 
 def run_worker():
     global bot_running
+    threading.Thread(target=start_health_server, daemon=True).start()
     print("🚀 24/7 Telegram F&O Background Worker Started...")
     send_telegram_alert(
         TG_TOKEN, TG_CHAT_ID,
-        "🤖 *24/7 Background Bot Online!*\nCommands:\n`/status` - Live P&L dekhein\n`/stopbot` - Bot rokein\n`/startbot` - Bot chalu karein\n`/exitall` - Open trades close karein"
+        "🤖 *24/7 Background Bot Online!*\nCommands:\n`/status` - Live P&L dekhein\n`/stopbot` - Bot rokein\n`/startbot` - Bot chalu karein\n`/exitall` - Open trade close karein"
     )
 
     while True:
@@ -102,43 +118,38 @@ def run_worker():
             trades_df = update_open_paper_trades(spot_map, TG_TOKEN, TG_CHAT_ID)
             today_df = trades_df[trades_df["Date"] == today_str] if not trades_df.empty else pd.DataFrame()
             today_pnl = round(float(today_df["PnL_Rs"].sum()), 2) if not today_df.empty else 0.0
+            open_count = len(today_df[today_df["Status"] == "OPEN"]) if not today_df.empty else 0
 
-            # Kill-Switch & Daily Target Check
             if today_pnl <= -DAILY_MAX_LOSS:
                 bot_running = False
                 send_telegram_alert(TG_TOKEN, TG_CHAT_ID, f"🚨 *MAX LOSS KILL-SWITCH!* Loss ₹{today_pnl} hit. Bot aaj ke liye band.")
             elif today_pnl >= DAILY_TARGET:
                 bot_running = False
                 send_telegram_alert(TG_TOKEN, TG_CHAT_ID, f"🎉 *DAILY TARGET HIT!* Profit +₹{today_pnl}. Bot aaj ke liye lock.")
-            elif active_signals and len(today_df) < MAX_TRADES:
-                open_df = today_df[today_df["Status"] == "OPEN"] if not today_df.empty else pd.DataFrame()
-                open_indices = set(open_df["Index"].tolist()) if not open_df.empty else set()
+            elif active_signals and open_count == 0 and len(today_df) < MAX_TRADES:
+                best = active_signals[0]
+                new_row = pd.DataFrame([{
+                    "Date": today_str, "Time": now_ist.strftime("%H:%M:%S"),
+                    "Mode": "Paper-BG", "Index": best["index"],
+                    "Contract": f"{best['atm_strike']} {best['side']}",
+                    "Side": best["side"], "Qty": best["lot"],
+                    "Entry_Spot": best["spot"], "Exit_Spot": best["spot"],
+                    "Target_Pts": best["req_pts"], "SL_Pts": best["sl_pts"],
+                    "PnL_Rs": 0.0, "Status": "OPEN"
+                }])
+                trades_df = pd.concat([trades_df, new_row], ignore_index=True)
+                save_trades(trades_df)
 
-                for sig in active_signals:
-                    if sig["index"] not in open_indices and len(today_df) < MAX_TRADES:
-                        new_row = pd.DataFrame([{
-                            "Date": today_str, "Time": now_ist.strftime("%H:%M:%S"),
-                            "Mode": "Paper-BG", "Index": sig["index"],
-                            "Contract": f"{sig['atm_strike']} {sig['side']}",
-                            "Side": sig["side"], "Qty": sig["lot"],
-                            "Entry_Spot": sig["spot"], "Exit_Spot": sig["spot"],
-                            "Target_Pts": sig["req_pts"], "SL_Pts": sig["sl_pts"],
-                            "PnL_Rs": 0.0, "Status": "OPEN"
-                        }])
-                        trades_df = pd.concat([trades_df, new_row], ignore_index=True)
-                        today_df = trades_df[trades_df["Date"] == today_str]
-                        save_trades(trades_df)
+                msg = (
+                    f"⚡ *AUTO TRADE ENTRY (Paper)*\n"
+                    f"Index: *{best['index']} {best['atm_strike']} {best['side']}*\n"
+                    f"Spot: `{best['spot']}` | Lot: `{best['lot']}`\n"
+                    f"🎯 Target: `+{best['req_pts']} pts` (₹{int(DAILY_TARGET)})\n"
+                    f"🛡️ SL: `-{best['sl_pts']} pts` (₹{int(DAILY_TARGET/2)})"
+                )
+                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, msg)
 
-                        msg = (
-                            f"⚡ *AUTO TRADE ENTRY (Paper)*\n"
-                            f"Index: *{sig['index']} {sig['atm_strike']} {sig['side']}*\n"
-                            f"Spot: `{sig['spot']}` | Lot: `{sig['lot']}`\n"
-                            f"🎯 Target: `+{sig['req_pts']} pts` (₹{int(DAILY_TARGET)})\n"
-                            f"🛡️ SL: `-{sig['sl_pts']} pts` (₹{int(DAILY_TARGET/2)})"
-                        )
-                        send_telegram_alert(TG_TOKEN, TG_CHAT_ID, msg)
-
-        time.sleep(60)  # Har 60 second mein scan karega
+        time.sleep(60)
 
 if __name__ == "__main__":
     run_worker()
