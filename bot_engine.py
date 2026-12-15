@@ -32,6 +32,16 @@ def calc_rsi(series, period=14):
     rs = gain / loss
     return 100 - (100 / (1 + rs))
 
+def calc_intraday_vwap(today_df):
+    """Aaj ke intraday session ka VWAP nikalta hai (Volume 0 hone par Typical Price mean fallback)."""
+    tp = (today_df["High"] + today_df["Low"] + today_df["Close"]) / 3.0
+    vol_sum = today_df["Volume"].sum() if "Volume" in today_df.columns else 0
+    if vol_sum > 0:
+        vwap_series = (tp * today_df["Volume"]).cumsum() / today_df["Volume"].cumsum()
+    else:
+        vwap_series = tp.expanding().mean()
+    return round(float(vwap_series.iloc[-1]), 2)
+
 def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
     cfg = INDEX_CONFIG[index_name]
     lot = cfg["lot"]
@@ -49,7 +59,6 @@ def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
     curr_price = round(float(df["Close"].iloc[-1]), 2)
     ema9 = float(df["EMA_9"].iloc[-1])
     ema21 = float(df["EMA_21"].iloc[-1])
-    # Pichli 3 candles ka EMA check (taaki 1-2 min yfinance delay mein entry miss na ho)
     ema9_3ago = float(df["EMA_9"].iloc[-4])
     ema21_3ago = float(df["EMA_21"].iloc[-4])
     rsi = round(float(df["RSI"].iloc[-1]), 2)
@@ -59,33 +68,48 @@ def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
 
     today_str = df.index[-1].strftime("%Y-%m-%d")
     today_df = df[df.index.strftime("%Y-%m-%d") == today_str]
-    orb_high = round(float(today_df["High"].iloc[0]), 2) if not today_df.empty else curr_price
-    orb_low = round(float(today_df["Low"].iloc[0]), 2) if not today_df.empty else curr_price
+
+    # 15-Minute ORB (9:15 AM - 9:30 AM ki pehli 3 candles)
+    if len(today_df) >= 3:
+        orb_df = today_df.iloc[:3]
+        orb_high = round(float(orb_df["High"].max()), 2)
+        orb_low = round(float(orb_df["Low"].min()), 2)
+        orb_ready = True
+    else:
+        orb_high = round(float(today_df["High"].max()), 2) if not today_df.empty else curr_price
+        orb_low = round(float(today_df["Low"].min()), 2) if not today_df.empty else curr_price
+        orb_ready = False
+
+    vwap = calc_intraday_vwap(today_df) if not today_df.empty else curr_price
+
+    # Dead-range check (0.08% se 0.65% ke beech valid ORB range)
+    orb_range_pct = ((orb_high - orb_low) / curr_price) * 100 if curr_price > 0 else 0
+    valid_orb_range = orb_ready and (0.08 <= orb_range_pct <= 0.65)
 
     atm_strike = round(curr_price / cfg["step"]) * cfg["step"]
 
     signal = "WAIT"
     side = None
 
-    # Setup 1: Morning ORB Breakout + Trend + RSI
-    if curr_price > orb_high and ema9 > ema21 and 55 <= rsi <= 72:
-        signal = f"BUY {atm_strike} CE (ORB)"
+    # Setup 1: 15-Min ORB Breakout + VWAP + 9/21 EMA + RSI
+    if valid_orb_range and curr_price > orb_high and curr_price > vwap and ema9 > ema21 and 55 <= rsi <= 72:
+        signal = f"BUY {atm_strike} CE (15m ORB+VWAP)"
         side = "CE"
-    elif curr_price < orb_low and ema9 < ema21 and 28 <= rsi <= 45:
-        signal = f"BUY {atm_strike} PE (ORB)"
+    elif valid_orb_range and curr_price < orb_low and curr_price < vwap and ema9 < ema21 and 28 <= rsi <= 45:
+        signal = f"BUY {atm_strike} PE (15m ORB+VWAP)"
         side = "PE"
-    # Setup 2: Recent 9/21 EMA Crossover (last 3 candles) + 15-min Breakout
-    elif ema9_3ago <= ema21_3ago and ema9 > ema21 and curr_price > recent_high and 56 <= rsi <= 70:
-        signal = f"BUY {atm_strike} CE (EMA Cross)"
+    # Setup 2: Fresh 9/21 EMA Crossover + 15-Min Breakout + VWAP
+    elif ema9_3ago <= ema21_3ago and ema9 > ema21 and curr_price > recent_high and curr_price > vwap and 56 <= rsi <= 70:
+        signal = f"BUY {atm_strike} CE (EMA+VWAP)"
         side = "CE"
-    elif ema9_3ago >= ema21_3ago and ema9 < ema21 and curr_price < recent_low and 30 <= rsi <= 44:
-        signal = f"BUY {atm_strike} PE (EMA Cross)"
+    elif ema9_3ago >= ema21_3ago and ema9 < ema21 and curr_price < recent_low and curr_price < vwap and 30 <= rsi <= 44:
+        signal = f"BUY {atm_strike} PE (EMA+VWAP)"
         side = "PE"
 
     return {
         "index": index_name, "spot": curr_price, "lot": lot,
         "req_pts": req_pts, "sl_pts": sl_pts,
-        "orb_high": orb_high, "orb_low": orb_low,
+        "orb_high": orb_high, "orb_low": orb_low, "vwap": vwap,
         "rsi": rsi, "atm_strike": atm_strike,
         "signal": signal, "side": side, "exch": cfg["exch"]
     }
