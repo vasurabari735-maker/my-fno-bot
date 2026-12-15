@@ -19,6 +19,7 @@ MAX_TRADES = int(os.environ.get("MAX_TRADES_DAY", "3"))
 IST = timezone(timedelta(hours=5, minutes=30))
 bot_running = True
 last_update_id = None
+taken_contracts_today = {}  # Format: {"2026-12-16": {"NIFTY 25900 PE"}}
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -44,11 +45,16 @@ def start_health_server():
 def get_ist_now():
     return datetime.now(IST)
 
-def is_market_open(now_ist):
+def is_scan_window(now_ist):
     if now_ist.weekday() >= 5:
         return False
     mins = now_ist.hour * 60 + now_ist.minute
-    return (9 * 60 + 20) <= mins <= (15 * 60 + 15)
+    # 9:20 AM se 3:00 PM tak nayi entry, aur 3:25 PM tak open trade monitoring
+    return (9 * 60 + 20) <= mins <= (15 * 60 + 25)
+
+def can_take_new_entry(now_ist):
+    mins = now_ist.hour * 60 + now_ist.minute
+    return (9 * 60 + 20) <= mins <= (15 * 60 + 0)
 
 def check_telegram_commands():
     global bot_running, last_update_id
@@ -103,17 +109,16 @@ def run_worker():
     global bot_running
     threading.Thread(target=start_health_server, daemon=True).start()
     print("🚀 24/7 Telegram F&O Background Worker Started...")
-    send_telegram_alert(
-        TG_TOKEN, TG_CHAT_ID,
-        "🤖 *24/7 Background Bot Online!*\nCommands:\n`/status` - Live P&L dekhein\n`/stopbot` - Bot rokein\n`/startbot` - Bot chalu karein\n`/exitall` - Open trade close karein"
-    )
 
     while True:
         check_telegram_commands()
         now_ist = get_ist_now()
         today_str = now_ist.strftime("%Y-%m-%d")
+        if today_str not in taken_contracts_today:
+            taken_contracts_today.clear()
+            taken_contracts_today[today_str] = set()
 
-        if bot_running and is_market_open(now_ist):
+        if bot_running and is_scan_window(now_ist):
             spot_map, active_signals = {}, []
             for idx_name in ["NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY"]:
                 res = scan_index_momentum(idx_name, target_rs=DAILY_TARGET, sl_rs=int(DAILY_TARGET / 2))
@@ -127,34 +132,43 @@ def run_worker():
             today_pnl = round(float(today_df["PnL_Rs"].sum()), 2) if not today_df.empty else 0.0
             open_count = len(today_df[today_df["Status"] == "OPEN"]) if not today_df.empty else 0
 
-            if today_pnl <= -DAILY_MAX_LOSS:
+            # 3:20 PM Intraday Square-off for Paper Trades
+            if now_ist.hour == 15 and now_ist.minute >= 20 and open_count > 0:
+                trades_df.loc[(trades_df["Date"] == today_str) & (trades_df["Status"] == "OPEN"), "Status"] = "EOD EXIT 🕒"
+                save_trades(trades_df)
+                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, f"🕒 *3:20 PM EOD AUTO-EXIT!* Aaj ka final P&L: *₹{today_pnl:+,.0f}*")
+            elif today_pnl <= -DAILY_MAX_LOSS:
                 bot_running = False
                 send_telegram_alert(TG_TOKEN, TG_CHAT_ID, f"🚨 *MAX LOSS KILL-SWITCH!* Loss ₹{today_pnl} hit. Bot aaj ke liye band.")
             elif today_pnl >= DAILY_TARGET:
                 bot_running = False
                 send_telegram_alert(TG_TOKEN, TG_CHAT_ID, f"🎉 *DAILY TARGET HIT!* Profit +₹{today_pnl}. Bot aaj ke liye lock.")
-            elif active_signals and open_count == 0 and len(today_df) < MAX_TRADES:
-                best = active_signals[0]
-                new_row = pd.DataFrame([{
-                    "Date": today_str, "Time": now_ist.strftime("%H:%M:%S"),
-                    "Mode": "Paper-BG", "Index": best["index"],
-                    "Contract": f"{best['atm_strike']} {best['side']}",
-                    "Side": best["side"], "Qty": best["lot"],
-                    "Entry_Spot": best["spot"], "Exit_Spot": best["spot"],
-                    "Target_Pts": best["req_pts"], "SL_Pts": best["sl_pts"],
-                    "PnL_Rs": 0.0, "Status": "OPEN"
-                }])
-                trades_df = pd.concat([trades_df, new_row], ignore_index=True)
-                save_trades(trades_df)
+            elif can_take_new_entry(now_ist) and active_signals and open_count == 0 and len(today_df) < MAX_TRADES:
+                for sig in active_signals:
+                    contract_key = f"{sig['index']} {sig['atm_strike']} {sig['side']}"
+                    if contract_key not in taken_contracts_today[today_str]:
+                        taken_contracts_today[today_str].add(contract_key)
+                        new_row = pd.DataFrame([{
+                            "Date": today_str, "Time": now_ist.strftime("%H:%M:%S"),
+                            "Mode": "Paper-BG", "Index": sig["index"],
+                            "Contract": f"{sig['atm_strike']} {sig['side']}",
+                            "Side": sig["side"], "Qty": sig["lot"],
+                            "Entry_Spot": sig["spot"], "Exit_Spot": sig["spot"],
+                            "Target_Pts": sig["req_pts"], "SL_Pts": sig["sl_pts"],
+                            "PnL_Rs": 0.0, "Status": "OPEN"
+                        }])
+                        trades_df = pd.concat([trades_df, new_row], ignore_index=True)
+                        save_trades(trades_df)
 
-                msg = (
-                    f"⚡ *AUTO TRADE ENTRY (Paper)*\n"
-                    f"Index: *{best['index']} {best['atm_strike']} {best['side']}*\n"
-                    f"Spot: `{best['spot']}` | Lot: `{best['lot']}`\n"
-                    f"🎯 Target: `+{best['req_pts']} pts` (₹{int(DAILY_TARGET)})\n"
-                    f"🛡️ SL: `-{best['sl_pts']} pts` (₹{int(DAILY_TARGET/2)})"
-                )
-                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, msg)
+                        msg = (
+                            f"⚡ *AUTO TRADE ENTRY (Paper)*\n"
+                            f"Setup: *{sig['signal']}*\n"
+                            f"Spot: `{sig['spot']}` | Lot: `{sig['lot']}`\n"
+                            f"🎯 Target: `+{sig['req_pts']} pts` (₹{int(DAILY_TARGET)})\n"
+                            f"🛡️ SL: `-{sig['sl_pts']} pts` (₹{int(DAILY_TARGET/2)})"
+                        )
+                        send_telegram_alert(TG_TOKEN, TG_CHAT_ID, msg)
+                        break
 
         time.sleep(45)
 
