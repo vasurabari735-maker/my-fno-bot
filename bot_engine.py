@@ -15,7 +15,6 @@ INDEX_CONFIG = {
 LOG_FILE = "trades_log.csv"
 
 def send_telegram_alert(token, chat_id, message):
-    """Telegram par instant alert bhejta hai."""
     if not token or not chat_id:
         return False
     url = f"https://api.telegram.org/bot{token.strip()}/sendMessage"
@@ -50,7 +49,13 @@ def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
     curr_price = round(float(df["Close"].iloc[-1]), 2)
     ema9 = float(df["EMA_9"].iloc[-1])
     ema21 = float(df["EMA_21"].iloc[-1])
+    prev_ema9 = float(df["EMA_9"].iloc[-2])
+    prev_ema21 = float(df["EMA_21"].iloc[-2])
     rsi = round(float(df["RSI"].iloc[-1]), 2)
+
+    # Pichli 3 candles ka High/Low (15-min range breakout ke liye)
+    recent_high = round(float(df["High"].iloc[-4:-1].max()), 2)
+    recent_low = round(float(df["Low"].iloc[-4:-1].min()), 2)
 
     today_str = df.index[-1].strftime("%Y-%m-%d")
     today_df = df[df.index.strftime("%Y-%m-%d") == today_str]
@@ -61,11 +66,20 @@ def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
 
     signal = "WAIT"
     side = None
+
+    # Setup 1: Morning ORB Breakout + Trend + RSI
     if curr_price > orb_high and ema9 > ema21 and 55 <= rsi <= 72:
-        signal = f"BUY {atm_strike} CE"
+        signal = f"BUY {atm_strike} CE (ORB)"
         side = "CE"
     elif curr_price < orb_low and ema9 < ema21 and 28 <= rsi <= 45:
-        signal = f"BUY {atm_strike} PE"
+        signal = f"BUY {atm_strike} PE (ORB)"
+        side = "PE"
+    # Setup 2: Fresh 9/21 EMA Crossover + 15-min Breakout
+    elif prev_ema9 <= prev_ema21 and ema9 > ema21 and curr_price > recent_high and 56 <= rsi <= 70:
+        signal = f"BUY {atm_strike} CE (EMA Cross)"
+        side = "CE"
+    elif prev_ema9 >= prev_ema21 and ema9 < ema21 and curr_price < recent_low and 30 <= rsi <= 44:
+        signal = f"BUY {atm_strike} PE (EMA Cross)"
         side = "PE"
 
     return {
