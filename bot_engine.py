@@ -33,7 +33,6 @@ def calc_rsi(series, period=14):
     return 100 - (100 / (1 + rs))
 
 def calc_intraday_vwap(today_df):
-    """Aaj ke intraday session ka VWAP nikalta hai (Volume 0 hone par Typical Price mean fallback)."""
     tp = (today_df["High"] + today_df["Low"] + today_df["Close"]) / 3.0
     vol_sum = today_df["Volume"].sum() if "Volume" in today_df.columns else 0
     if vol_sum > 0:
@@ -69,7 +68,6 @@ def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
     today_str = df.index[-1].strftime("%Y-%m-%d")
     today_df = df[df.index.strftime("%Y-%m-%d") == today_str]
 
-    # 15-Minute ORB (9:15 AM - 9:30 AM ki pehli 3 candles)
     if len(today_df) >= 3:
         orb_df = today_df.iloc[:3]
         orb_high = round(float(orb_df["High"].max()), 2)
@@ -81,8 +79,6 @@ def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
         orb_ready = False
 
     vwap = calc_intraday_vwap(today_df) if not today_df.empty else curr_price
-
-    # Dead-range check (0.08% se 0.65% ke beech valid ORB range)
     orb_range_pct = ((orb_high - orb_low) / curr_price) * 100 if curr_price > 0 else 0
     valid_orb_range = orb_ready and (0.08 <= orb_range_pct <= 0.65)
 
