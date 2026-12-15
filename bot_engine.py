@@ -14,6 +14,18 @@ INDEX_CONFIG = {
 
 LOG_FILE = "trades_log.csv"
 
+def send_telegram_alert(token, chat_id, message):
+    """Telegram par instant alert bhejta hai."""
+    if not token or not chat_id:
+        return False
+    url = f"https://api.telegram.org/bot{token.strip()}/sendMessage"
+    payload = {"chat_id": str(chat_id).strip(), "text": message, "parse_mode": "Markdown"}
+    try:
+        r = requests.post(url, json=payload, timeout=6)
+        return r.status_code == 200
+    except Exception:
+        return False
+
 def calc_rsi(series, period=14):
     delta = series.diff()
     gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
@@ -76,7 +88,7 @@ def load_trades():
 def save_trades(df):
     df.to_csv(LOG_FILE, index=False)
 
-def update_open_paper_trades(spot_map):
+def update_open_paper_trades(spot_map, tg_token="", tg_chat=""):
     df = load_trades()
     if df.empty:
         return df
@@ -95,11 +107,15 @@ def update_open_paper_trades(spot_map):
             df.at[i, "PnL_Rs"] = pnl
 
             if opt_pts_move >= float(row["Target_Pts"]):
+                final_pnl = round(float(row["Target_Pts"]) * int(row["Qty"]), 2)
                 df.at[i, "Status"] = "TARGET HIT ✅"
-                df.at[i, "PnL_Rs"] = round(float(row["Target_Pts"]) * int(row["Qty"]), 2)
+                df.at[i, "PnL_Rs"] = final_pnl
+                send_telegram_alert(tg_token, tg_chat, f"🎯 *TARGET HIT!* ✅\nIndex: *{idx_name} {row['Contract']}*\nProfit: *+₹{final_pnl}*")
             elif opt_pts_move <= -float(row["SL_Pts"]):
+                final_loss = round(-float(row["SL_Pts"]) * int(row["Qty"]), 2)
                 df.at[i, "Status"] = "SL HIT ❌"
-                df.at[i, "PnL_Rs"] = round(-float(row["SL_Pts"]) * int(row["Qty"]), 2)
+                df.at[i, "PnL_Rs"] = final_loss
+                send_telegram_alert(tg_token, tg_chat, f"🛑 *STOP-LOSS HIT!* ❌\nIndex: *{idx_name} {row['Contract']}*\nLoss: *₹{final_loss}*")
             changed = True
     if changed:
         save_trades(df)
