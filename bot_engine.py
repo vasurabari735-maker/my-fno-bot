@@ -87,14 +87,12 @@ def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
     signal = "WAIT"
     side = None
 
-    # Setup 1: 15-Min ORB Breakout + VWAP + 9/21 EMA + RSI
     if valid_orb_range and curr_price > orb_high and curr_price > vwap and ema9 > ema21 and 55 <= rsi <= 72:
         signal = f"BUY {atm_strike} CE (15m ORB+VWAP)"
         side = "CE"
     elif valid_orb_range and curr_price < orb_low and curr_price < vwap and ema9 < ema21 and 28 <= rsi <= 45:
         signal = f"BUY {atm_strike} PE (15m ORB+VWAP)"
         side = "PE"
-    # Setup 2: Fresh 9/21 EMA Crossover + 15-Min Breakout + VWAP
     elif ema9_3ago <= ema21_3ago and ema9 > ema21 and curr_price > recent_high and curr_price > vwap and 56 <= rsi <= 70:
         signal = f"BUY {atm_strike} CE (EMA+VWAP)"
         side = "CE"
