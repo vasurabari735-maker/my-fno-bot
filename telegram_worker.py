@@ -20,12 +20,19 @@ IST = timezone(timedelta(hours=5, minutes=30))
 bot_running = True
 last_update_id = None
 
-# Render Free Web Service ke liye dummy health-check server
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", "2")
         self.end_headers()
-        self.wfile.write(b"FnO Telegram Bot Running")
+        self.wfile.write(b"OK")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+
     def log_message(self, format, *args):
         pass
 
@@ -149,7 +156,7 @@ def run_worker():
                 )
                 send_telegram_alert(TG_TOKEN, TG_CHAT_ID, msg)
 
-        time.sleep(60)
+        time.sleep(45)
 
 if __name__ == "__main__":
     run_worker()
