@@ -87,16 +87,18 @@ def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
     signal = "WAIT"
     side = None
 
-    if valid_orb_range and curr_price > orb_high and curr_price > vwap and ema9 > ema21 and 55 <= rsi <= 72:
+    # Setup 1: 15-Min ORB + VWAP + 9/21 EMA + Tight RSI (55-67 CE / 33-45 PE)
+    if valid_orb_range and curr_price > orb_high and curr_price > vwap and ema9 > ema21 and 55 <= rsi <= 67:
         signal = f"BUY {atm_strike} CE (15m ORB+VWAP)"
         side = "CE"
-    elif valid_orb_range and curr_price < orb_low and curr_price < vwap and ema9 < ema21 and 28 <= rsi <= 45:
+    elif valid_orb_range and curr_price < orb_low and curr_price < vwap and ema9 < ema21 and 33 <= rsi <= 45:
         signal = f"BUY {atm_strike} PE (15m ORB+VWAP)"
         side = "PE"
-    elif ema9_3ago <= ema21_3ago and ema9 > ema21 and curr_price > recent_high and curr_price > vwap and 56 <= rsi <= 70:
+    # Setup 2: Fresh 9/21 EMA Crossover + 15-Min Breakout + VWAP + Tight RSI
+    elif ema9_3ago <= ema21_3ago and ema9 > ema21 and curr_price > recent_high and curr_price > vwap and 56 <= rsi <= 67:
         signal = f"BUY {atm_strike} CE (EMA+VWAP)"
         side = "CE"
-    elif ema9_3ago >= ema21_3ago and ema9 < ema21 and curr_price < recent_low and curr_price < vwap and 30 <= rsi <= 44:
+    elif ema9_3ago >= ema21_3ago and ema9 < ema21 and curr_price < recent_low and curr_price < vwap and 33 <= rsi <= 44:
         signal = f"BUY {atm_strike} PE (EMA+VWAP)"
         side = "PE"
 
@@ -123,8 +125,9 @@ def save_trades(df):
 def update_open_paper_trades(spot_map, tg_token="", tg_chat=""):
     df = load_trades()
     if df.empty:
-        return df
+        return df, False
     changed = False
+    just_closed = False
     for i, row in df.iterrows():
         if row["Status"] == "OPEN":
             idx_name = row["Index"]
@@ -142,16 +145,18 @@ def update_open_paper_trades(spot_map, tg_token="", tg_chat=""):
                 final_pnl = round(float(row["Target_Pts"]) * int(row["Qty"]), 2)
                 df.at[i, "Status"] = "TARGET HIT ✅"
                 df.at[i, "PnL_Rs"] = final_pnl
+                just_closed = True
                 send_telegram_alert(tg_token, tg_chat, f"🎯 *TARGET HIT!* ✅\nIndex: *{idx_name} {row['Contract']}*\nProfit: *+₹{final_pnl}*")
             elif opt_pts_move <= -float(row["SL_Pts"]):
                 final_loss = round(-float(row["SL_Pts"]) * int(row["Qty"]), 2)
                 df.at[i, "Status"] = "SL HIT ❌"
                 df.at[i, "PnL_Rs"] = final_loss
+                just_closed = True
                 send_telegram_alert(tg_token, tg_chat, f"🛑 *STOP-LOSS HIT!* ❌\nIndex: *{idx_name} {row['Contract']}*\nLoss: *₹{final_loss}*")
             changed = True
     if changed:
         save_trades(df)
-    return df
+    return df, just_closed
 
 def angel_login(api_key, client_id, pin, totp_secret):
     if not all([api_key, client_id, pin, totp_secret]):
