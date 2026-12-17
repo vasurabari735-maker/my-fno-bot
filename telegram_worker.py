@@ -15,11 +15,13 @@ TG_CHAT_ID = str(os.environ.get("TELEGRAM_CHAT_ID", "")).strip()
 DAILY_TARGET = float(os.environ.get("DAILY_TARGET", "1600"))
 DAILY_MAX_LOSS = float(os.environ.get("DAILY_MAX_LOSS", "1200"))
 MAX_TRADES = int(os.environ.get("MAX_TRADES_DAY", "3"))
+COOLDOWN_MINUTES = 10
 
 IST = timezone(timedelta(hours=5, minutes=30))
 bot_running = True
 last_update_id = None
 taken_contracts_today = {}
+last_exit_time = None
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -52,11 +54,18 @@ def is_scan_window(now_ist):
     return (9 * 60 + 30) <= mins <= (15 * 60 + 25)
 
 def can_take_new_entry(now_ist):
+    global last_exit_time
     mins = now_ist.hour * 60 + now_ist.minute
-    return (9 * 60 + 30) <= mins <= (15 * 60 + 0)
+    if not ((9 * 60 + 30) <= mins <= (15 * 60 + 0)):
+        return False
+    if last_exit_time is not None:
+        elapsed_mins = (now_ist - last_exit_time).total_seconds() / 60.0
+        if elapsed_mins < COOLDOWN_MINUTES:
+            return False
+    return True
 
 def check_telegram_commands():
-    global bot_running, last_update_id
+    global bot_running, last_update_id, last_exit_time
     if not TG_TOKEN:
         return
     url = f"https://api.telegram.org/bot{TG_TOKEN}/getUpdates"
@@ -76,7 +85,7 @@ def check_telegram_commands():
 
             if text == "/startbot":
                 bot_running = True
-                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "▶️ *Background Bot STARTED!* (15m ORB + VWAP Mode)")
+                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "▶️ *Background Bot STARTED!* (15m ORB + VWAP + 10m Cooldown)")
             elif text == "/stopbot":
                 bot_running = False
                 send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "🛑 *Background Bot STOPPED!*")
@@ -85,6 +94,7 @@ def check_telegram_commands():
                 if not df.empty and "OPEN" in df["Status"].values:
                     df.loc[df["Status"] == "OPEN", "Status"] = "MANUAL EXIT"
                     save_trades(df)
+                    last_exit_time = get_ist_now()
                     send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "🔴 *Sabhi OPEN trades close kar diye gaye hain!*")
                 else:
                     send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "ℹ️ Abhi koi OPEN trade nahi hai.")
@@ -97,7 +107,7 @@ def check_telegram_commands():
                 status_txt = (
                     f"📊 *F&O Bot Live Status*\n"
                     f"State: *{'🟢 ACTIVE' if bot_running else '🔴 PAUSED'}*\n"
-                    f"Strategy: *15m ORB + VWAP*\n"
+                    f"Strategy: *15m ORB + VWAP + Cooldown*\n"
                     f"Today's P&L: *₹{t_pnl:+,.0f}*\n"
                     f"Today's Trades: *{len(t_df)} / {MAX_TRADES}* (Open: {open_n})"
                 )
@@ -106,9 +116,9 @@ def check_telegram_commands():
         pass
 
 def run_worker():
-    global bot_running
+    global bot_running, last_exit_time
     threading.Thread(target=start_health_server, daemon=True).start()
-    print("🚀 24/7 Telegram F&O Background Worker (15m ORB + VWAP) Started...")
+    print("🚀 24/7 Telegram F&O Background Worker (15m ORB + VWAP + Cooldown) Started...")
 
     while True:
         check_telegram_commands()
@@ -117,18 +127,22 @@ def run_worker():
         if today_str not in taken_contracts_today:
             taken_contracts_today.clear()
             taken_contracts_today[today_str] = set()
+            last_exit_time = None
 
         if bot_running and is_scan_window(now_ist):
             spot_map, active_signals = {}, []
-            # High-liquidity indices focus (SEBI rules ke baad best liquidity)
+            fixed_sl_rs = int(DAILY_TARGET / 2)
             for idx_name in ["NIFTY", "SENSEX", "BANKNIFTY"]:
-                res = scan_index_momentum(idx_name, target_rs=DAILY_TARGET, sl_rs=int(DAILY_TARGET / 2))
+                res = scan_index_momentum(idx_name, target_rs=DAILY_TARGET, sl_rs=fixed_sl_rs)
                 if res:
                     spot_map[idx_name] = res["spot"]
                     if res["side"]:
                         active_signals.append(res)
 
-            trades_df = update_open_paper_trades(spot_map, TG_TOKEN, TG_CHAT_ID)
+            trades_df, just_closed = update_open_paper_trades(spot_map, TG_TOKEN, TG_CHAT_ID)
+            if just_closed:
+                last_exit_time = now_ist
+
             today_df = trades_df[trades_df["Date"] == today_str] if not trades_df.empty else pd.DataFrame()
             today_pnl = round(float(today_df["PnL_Rs"].sum()), 2) if not today_df.empty else 0.0
             open_count = len(today_df[today_df["Status"] == "OPEN"]) if not today_df.empty else 0
@@ -166,7 +180,7 @@ def run_worker():
                             f"Spot: `{sig['spot']}` | VWAP: `{sig['vwap']}`\n"
                             f"Lot: `{sig['lot']}` | RSI: `{sig['rsi']}`\n"
                             f"🎯 Target: `+{sig['req_pts']} pts` (₹{int(DAILY_TARGET)})\n"
-                            f"🛡️ SL: `-{sig['sl_pts']} pts` (₹{int(DAILY_TARGET/2)})"
+                            f"🛡️ SL: `-{sig['sl_pts']} pts` (₹{fixed_sl_rs})"
                         )
                         send_telegram_alert(TG_TOKEN, TG_CHAT_ID, msg)
                         break
