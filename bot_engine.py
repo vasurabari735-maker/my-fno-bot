@@ -1,18 +1,26 @@
 import os
+import time
 import requests
 import pyotp
-import yfinance as yf
 import pandas as pd
+from datetime import datetime, timedelta, timezone
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
+# Angel One Index Spot Symbol Tokens (NSE / BSE)
 INDEX_CONFIG = {
-    "NIFTY": {"yf": "^NSEI", "lot": 65, "step": 50, "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
-    "BANKNIFTY": {"yf": "^NSEBANK", "lot": 30, "step": 100, "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
-    "FINNIFTY": {"yf": "NIFTY_FIN_SERVICE.NS", "lot": 60, "step": 50, "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
-    "MIDCPNIFTY": {"yf": "^NSEMDCP50", "lot": 120, "step": 25, "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
-    "SENSEX": {"yf": "^BSESN", "lot": 20, "step": 100, "target_rs": 1600, "sl_rs": 800, "exch": "BFO"},
+    "NIFTY":      {"exch_spot": "NSE", "token": "99926000", "lot": 65,  "step": 50,  "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
+    "BANKNIFTY":  {"exch_spot": "NSE", "token": "99926009", "lot": 30,  "step": 100, "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
+    "FINNIFTY":   {"exch_spot": "NSE", "token": "99926037", "lot": 60,  "step": 50,  "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
+    "MIDCPNIFTY": {"exch_spot": "NSE", "token": "99926074", "lot": 120, "step": 25,  "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
+    "SENSEX":     {"exch_spot": "BSE", "token": "99919000", "lot": 20,  "step": 100, "target_rs": 1600, "sl_rs": 800, "exch": "BFO"},
 }
 
 LOG_FILE = "trades_log.csv"
+
+# In-memory session cache taaki baar-baar login na karna pade
+_ANGEL_SESSION = {"headers": None, "date": None}
+
 
 def send_telegram_alert(token, chat_id, message):
     if not token or not chat_id:
@@ -25,12 +33,123 @@ def send_telegram_alert(token, chat_id, message):
     except Exception:
         return False
 
+
+def angel_login(api_key, client_id, pin, totp_secret):
+    if not all([api_key, client_id, pin, totp_secret]):
+        return None
+    try:
+        totp = pyotp.TOTP(totp_secret.strip()).now()
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-UserType": "USER",
+            "X-SourceID": "WEB",
+            "X-ClientLocalIP": "127.0.0.1",
+            "X-ClientPublicIP": "127.0.0.1",
+            "X-MACAddress": "00:00:00:00:00:00",
+            "X-PrivateKey": api_key.strip(),
+        }
+        url = "https://apiconnect.angelone.in/rest/auth/angelbroking/user/v1/loginByPassword"
+        res = requests.post(
+            url,
+            json={"clientcode": client_id.strip(), "password": pin.strip(), "totp": totp},
+            headers=headers,
+            timeout=8,
+        ).json()
+        if res.get("status") and res.get("data", {}).get("jwtToken"):
+            headers["Authorization"] = f"Bearer {res['data']['jwtToken']}"
+            return headers
+    except Exception:
+        pass
+    return None
+
+
+def get_angel_headers():
+    """Render Environment Variables se daily cached Angel One session headers return karta hai."""
+    today = datetime.now(IST).strftime("%Y-%m-%d")
+    if _ANGEL_SESSION["headers"] and _ANGEL_SESSION["date"] == today:
+        return _ANGEL_SESSION["headers"]
+
+    api_key = os.getenv("ANGEL_API_KEY", "")
+    client_id = os.getenv("ANGEL_CLIENT_ID", "")
+    pin = os.getenv("ANGEL_PIN", "")
+    totp_secret = os.getenv("ANGEL_TOTP_SECRET", "")
+
+    headers = angel_login(api_key, client_id, pin, totp_secret)
+    if headers:
+        _ANGEL_SESSION["headers"] = headers
+        _ANGEL_SESSION["date"] = today
+    return headers
+
+
+def fetch_angel_candles(exchange, symbol_token, interval="FIVE_MINUTE", days=2):
+    """Angel One Historical API se 5-min OHLCV candles laata hai."""
+    headers = get_angel_headers()
+    if not headers:
+        return pd.DataFrame()
+
+    now_ist = datetime.now(IST)
+    from_dt = (now_ist - timedelta(days=days)).replace(hour=9, minute=15, second=0, microsecond=0)
+
+    payload = {
+        "exchange": exchange,
+        "symboltoken": symbol_token,
+        "interval": interval,
+        "fromdate": from_dt.strftime("%Y-%m-%d %H:%M"),
+        "todate": now_ist.strftime("%Y-%m-%d %H:%M"),
+    }
+
+    url = "https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData"
+    try:
+        res = requests.post(url, json=payload, headers=headers, timeout=10).json()
+        # Agar token expire ho gaya ho toh 1 baar re-login retry
+        if not res.get("status"):
+            _ANGEL_SESSION["headers"] = None
+            headers = get_angel_headers()
+            if headers:
+                res = requests.post(url, json=payload, headers=headers, timeout=10).json()
+
+        data = res.get("data")
+        if not res.get("status") or not data:
+            return pd.DataFrame()
+
+        df = pd.DataFrame(data, columns=["Timestamp", "Open", "High", "Low", "Close", "Volume"])
+        df["Timestamp"] = pd.to_datetime(df["Timestamp"])
+        df.set_index("Timestamp", inplace=True)
+        for col in ["Open", "High", "Low", "Close", "Volume"]:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        return df.dropna()
+    except Exception:
+        return pd.DataFrame()
+
+
+def fetch_angel_ltp(exchange, tradingsymbol, symbol_token):
+    """Angel One Live Market Data API se exact LTP laata hai."""
+    headers = get_angel_headers()
+    if not headers:
+        return None
+    url = "https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/getLtpData"
+    payload = {
+        "exchange": exchange,
+        "tradingsymbol": tradingsymbol,
+        "symboltoken": str(symbol_token),
+    }
+    try:
+        res = requests.post(url, json=payload, headers=headers, timeout=6).json()
+        if res.get("status") and res.get("data"):
+            return float(res["data"]["ltp"])
+    except Exception:
+        pass
+    return None
+
+
 def calc_rsi(series, period=14):
     delta = series.diff()
     gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
     loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
     rs = gain / loss
     return 100 - (100 / (1 + rs))
+
 
 def calc_intraday_vwap(today_df):
     tp = (today_df["High"] + today_df["Low"] + today_df["Close"]) / 3.0
@@ -41,13 +160,14 @@ def calc_intraday_vwap(today_df):
         vwap_series = tp.expanding().mean()
     return round(float(vwap_series.iloc[-1]), 2)
 
+
 def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
     cfg = INDEX_CONFIG[index_name]
     lot = cfg["lot"]
     req_pts = round(target_rs / lot, 2)
     sl_pts = round(sl_rs / lot, 2)
 
-    df = yf.Ticker(cfg["yf"]).history(period="2d", interval="5m")
+    df = fetch_angel_candles(cfg["exch_spot"], cfg["token"], interval="FIVE_MINUTE", days=4)
     if df.empty or len(df) < 15:
         return None
 
@@ -107,8 +227,9 @@ def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
         "req_pts": req_pts, "sl_pts": sl_pts,
         "orb_high": orb_high, "orb_low": orb_low, "vwap": vwap,
         "rsi": rsi, "atm_strike": atm_strike,
-        "signal": signal, "side": side, "exch": cfg["exch"]
+        "signal": signal, "side": side, "exch": cfg["exch"],
     }
+
 
 def load_trades():
     cols = ["Date", "Time", "Mode", "Index", "Contract", "Side", "Qty", "Entry_Spot", "Exit_Spot", "Target_Pts", "SL_Pts", "PnL_Rs", "Status"]
@@ -119,8 +240,10 @@ def load_trades():
             pass
     return pd.DataFrame(columns=cols)
 
+
 def save_trades(df):
     df.to_csv(LOG_FILE, index=False)
+
 
 def update_open_paper_trades(spot_map, tg_token="", tg_chat=""):
     df = load_trades()
@@ -158,25 +281,6 @@ def update_open_paper_trades(spot_map, tg_token="", tg_chat=""):
         save_trades(df)
     return df, just_closed
 
-def angel_login(api_key, client_id, pin, totp_secret):
-    if not all([api_key, client_id, pin, totp_secret]):
-        return None
-    try:
-        totp = pyotp.TOTP(totp_secret.strip()).now()
-        headers = {
-            "Content-Type": "application/json", "Accept": "application/json",
-            "X-UserType": "USER", "X-SourceID": "WEB",
-            "X-ClientLocalIP": "127.0.0.1", "X-ClientPublicIP": "127.0.0.1",
-            "X-MACAddress": "00:00:00:00:00:00", "X-PrivateKey": api_key.strip()
-        }
-        url = "https://apiconnect.angelone.in/rest/auth/angelbroking/user/v1/loginByPassword"
-        res = requests.post(url, json={"clientcode": client_id.strip(), "password": pin.strip(), "totp": totp}, headers=headers, timeout=6).json()
-        if res.get("status"):
-            headers["Authorization"] = f"Bearer {res['data']['jwtToken']}"
-            return headers
-    except Exception:
-        pass
-    return None
 
 def fetch_angel_positions_and_trades(headers):
     try:
