@@ -3,3 +3,4 @@ pyotp
 logzero
 requests
 pandas
+websocket-client
