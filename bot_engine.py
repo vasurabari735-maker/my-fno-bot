@@ -1,317 +1,208 @@
 import os
+import json
+import time
 import requests
 import pyotp
+import numpy as np
 import pandas as pd
 from datetime import datetime, timedelta, timezone
+from SmartApi import SmartConnect
 
 IST = timezone(timedelta(hours=5, minutes=30))
+TRADES_FILE = "paper_trades.csv"
 
-# Angel One Index Spot Symbol Tokens (NSE / BSE)
+# Angel One SmartAPI credentials (Environment Variables)
+API_KEY = os.environ.get("ANGEL_API_KEY", "").strip()
+CLIENT_CODE = os.environ.get("ANGEL_CLIENT_CODE", "").strip()
+PIN = os.environ.get("ANGEL_PIN", "").strip()
+TOTP_SECRET = os.environ.get("ANGEL_TOTP_SECRET", "").strip()
+
+# Setup 4.1 Global Parameters
+MAX_VWAP_DIST_PCT = 0.40
+MIN_ADX = 20.0
+BE_TRIGGER_RS = 900.0
+BE_BUFFER_RS = 100.0
+DELTA_EST = 0.52
+
 INDEX_CONFIG = {
-    "NIFTY":      {"exch_spot": "NSE", "token": "99926000", "lot": 65,  "step": 50,  "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
-    "BANKNIFTY":  {"exch_spot": "NSE", "token": "99926009", "lot": 30,  "step": 100, "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
-    "FINNIFTY":   {"exch_spot": "NSE", "token": "99926037", "lot": 60,  "step": 50,  "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
-    "MIDCPNIFTY": {"exch_spot": "NSE", "token": "99926074", "lot": 120, "step": 25,  "target_rs": 1600, "sl_rs": 800, "exch": "NFO"},
-    "SENSEX":     {"exch_spot": "BSE", "token": "99919000", "lot": 20,  "step": 100, "target_rs": 1600, "sl_rs": 800, "exch": "BFO"},
+    "NIFTY": {
+        "exch_spot": "NSE",
+        "token": "99926000",
+        "lot": 75,
+        "step": 50,
+        "target_rs": 2000.0,
+        "sl_rs": 800.0,
+    },
+    "SENSEX": {
+        "exch_spot": "BSE",
+        "token": "99919000",
+        "lot": 20,
+        "step": 100,
+        "target_rs": 2000.0,
+        "sl_rs": 800.0,
+    },
+    "BANKNIFTY": {
+        "exch_spot": "NSE",
+        "token": "99926009",
+        "lot": 30,
+        "step": 100,
+        "target_rs": 2000.0,
+        "sl_rs": 800.0,
+    },
+    "FINNIFTY": {
+        "exch_spot": "NSE",
+        "token": "99926037",
+        "lot": 65,
+        "step": 50,
+        "target_rs": 2000.0,
+        "sl_rs": 800.0,
+    },
+    "MIDCPNIFTY": {
+        "exch_spot": "NSE",
+        "token": "99926074",
+        "lot": 120,
+        "step": 25,
+        "target_rs": 2000.0,
+        "sl_rs": 800.0,
+    },
 }
 
-LOG_FILE = "trades_log.csv"
-MAX_VWAP_DIST_PCT = 0.40  # Spot agar VWAP se 0.40% se zyada door ho toh entry skip
+_smart_api = None
+_last_login_ts = 0
 
-# In-memory caches (Render free tier par fast chalne ke liye)
-_ANGEL_SESSION = {"headers": None, "date": None}
-_SCRIP_CACHE = {"df": pd.DataFrame(), "date": None}
+
+def get_smart_api():
+    """Login to Angel One SmartAPI and cache session."""
+    global _smart_api, _last_login_ts
+    now = time.time()
+    if _smart_api is not None and (now - _last_login_ts) < 3600 * 6:
+        return _smart_api
+
+    if not (API_KEY and CLIENT_CODE and PIN and TOTP_SECRET):
+        return None
+
+    try:
+        smart = SmartConnect(api_key=API_KEY)
+        totp = pyotp.TOTP(TOTP_SECRET).now()
+        data = smart.generateSession(CLIENT_CODE, PIN, totp)
+        if data and data.get("status"):
+            _smart_api = smart
+            _last_login_ts = now
+            return _smart_api
+    except Exception as e:
+        print(f"Angel One login error: {e}")
+    return None
 
 
 def send_telegram_alert(token, chat_id, message):
+    """Send Telegram markdown message safely."""
     if not token or not chat_id:
         return False
-    url = f"https://api.telegram.org/bot{token.strip()}/sendMessage"
-    payload = {"chat_id": str(chat_id).strip(), "text": message, "parse_mode": "Markdown"}
-    try:
-        r = requests.post(url, json=payload, timeout=6)
-        return r.status_code == 200
-    except Exception:
-        return False
-
-
-def send_telegram_document(token, chat_id, file_path=LOG_FILE, caption="📊 Paper Trades Backup CSV"):
-    """Telegram par trades_log.csv file directly bhejne ke liye."""
-    if not token or not chat_id or not os.path.exists(file_path):
-        return False
-    url = f"https://api.telegram.org/bot{token.strip()}/sendDocument"
-    try:
-        with open(file_path, "rb") as f:
-            r = requests.post(
-                url,
-                data={"chat_id": str(chat_id).strip(), "caption": caption},
-                files={"document": (os.path.basename(file_path), f)},
-                timeout=12,
-            )
-        return r.status_code == 200
-    except Exception:
-        return False
-
-
-def angel_login(api_key, client_id, pin, totp_secret):
-    if not all([api_key, client_id, pin, totp_secret]):
-        return None
-    try:
-        totp = pyotp.TOTP(totp_secret.strip()).now()
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "X-UserType": "USER",
-            "X-SourceID": "WEB",
-            "X-ClientLocalIP": "127.0.0.1",
-            "X-ClientPublicIP": "127.0.0.1",
-            "X-MACAddress": "00:00:00:00:00:00",
-            "X-PrivateKey": api_key.strip(),
-        }
-        url = "https://apiconnect.angelone.in/rest/auth/angelbroking/user/v1/loginByPassword"
-        res = requests.post(
-            url,
-            json={"clientcode": client_id.strip(), "password": pin.strip(), "totp": totp},
-            headers=headers,
-            timeout=8,
-        ).json()
-        if res.get("status") and res.get("data", {}).get("jwtToken"):
-            headers["Authorization"] = f"Bearer {res['data']['jwtToken']}"
-            return headers
-    except Exception:
-        pass
-    return None
-
-
-def get_angel_headers():
-    today = datetime.now(IST).strftime("%Y-%m-%d")
-    if _ANGEL_SESSION["headers"] and _ANGEL_SESSION["date"] == today:
-        return _ANGEL_SESSION["headers"]
-
-    headers = angel_login(
-        os.getenv("ANGEL_API_KEY", ""),
-        os.getenv("ANGEL_CLIENT_ID", ""),
-        os.getenv("ANGEL_PIN", ""),
-        os.getenv("ANGEL_TOTP_SECRET", ""),
-    )
-    if headers:
-        _ANGEL_SESSION["headers"] = headers
-        _ANGEL_SESSION["date"] = today
-    return headers
-
-
-def load_option_scrip_master():
-    """Din mein 1 baar Angel One OpenAPIScripMaster se sirf active index options cache karta hai."""
-    today = datetime.now(IST).strftime("%Y-%m-%d")
-    if not _SCRIP_CACHE["df"].empty and _SCRIP_CACHE["date"] == today:
-        return _SCRIP_CACHE["df"]
-
-    url = "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
-    try:
-        res = requests.get(url, timeout=20).json()
-        df = pd.DataFrame(res)
-        # Filter sirf OPTIDX (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, SENSEX) taaki memory light rahe
-        df = df[(df["instrumenttype"] == "OPTIDX") & (df["name"].isin(INDEX_CONFIG.keys()))].copy()
-        df["strike_num"] = pd.to_numeric(df["strike"], errors="coerce") / 100.0
-        df["expiry_dt"] = pd.to_datetime(df["expiry"], format="%d%b%Y", errors="coerce")
-        today_dt = pd.Timestamp(datetime.now(IST).date())
-        df = df[df["expiry_dt"] >= today_dt].copy()
-        _SCRIP_CACHE["df"] = df
-        _SCRIP_CACHE["date"] = today
-        return df
-    except Exception:
-        return pd.DataFrame()
-
-
-def find_nearest_option_contract(index_name, strike, side):
-    """Nearest expiry ka exact Angel One tradingsymbol aur token return karta hai."""
-    df = load_option_scrip_master()
-    if df.empty or not side:
-        return None, None
-    sub = df[
-        (df["name"] == index_name)
-        & (df["strike_num"] == float(strike))
-        & (df["symbol"].str.endswith(side))
-    ].sort_values("expiry_dt")
-    if sub.empty:
-        return None, None
-    row = sub.iloc[0]
-    return str(row["symbol"]), str(row["token"])
-
-
-def fetch_angel_ltp(exchange, tradingsymbol, symbol_token):
-    headers = get_angel_headers()
-    if not headers or not tradingsymbol or not symbol_token:
-        return None
-    url = "https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/getLtpData"
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {
-        "exchange": exchange,
-        "tradingsymbol": tradingsymbol,
-        "symboltoken": str(symbol_token),
+        "chat_id": str(chat_id),
+        "text": message,
+        "parse_mode": "Markdown",
     }
     try:
-        res = requests.post(url, json=payload, headers=headers, timeout=6).json()
-        if res.get("status") and res.get("data"):
-            return float(res["data"]["ltp"])
-    except Exception:
-        pass
-    return None
+        res = requests.post(url, json=payload, timeout=10)
+        return res.status_code == 200
+    except Exception as e:
+        print(f"Telegram send error: {e}")
+        return False
 
 
-def fetch_angel_candles(exchange, symbol_token, interval="FIVE_MINUTE", days=4):
-    headers = get_angel_headers()
-    if not headers:
+def calc_rsi(series, period=14):
+    """Wilder's RSI calculation."""
+    delta = series.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.ewm(alpha=1 / period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    return (100 - (100 / (1 + rs))).fillna(50.0)
+
+
+def calc_adx(df, period=14):
+    """Calculate ADX(14) for trend strength filtering."""
+    high = df["High"]
+    low = df["Low"]
+    close = df["Close"]
+
+    plus_dm = high.diff()
+    minus_dm = -low.diff()
+    plus_dm = np.where((plus_dm > minus_dm) & (plus_dm > 0), plus_dm, 0.0)
+    minus_dm = np.where((minus_dm > plus_dm) & (minus_dm > 0), minus_dm, 0.0)
+
+    tr1 = high - low
+    tr2 = (high - close.shift(1)).abs()
+    tr3 = (low - close.shift(1)).abs()
+    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+
+    atr = tr.ewm(alpha=1 / period, adjust=False).mean()
+    plus_di = 100 * (
+        pd.Series(plus_dm, index=df.index).ewm(alpha=1 / period, adjust=False).mean()
+        / atr.replace(0, np.nan)
+    )
+    minus_di = 100 * (
+        pd.Series(minus_dm, index=df.index).ewm(alpha=1 / period, adjust=False).mean()
+        / atr.replace(0, np.nan)
+    )
+
+    dx = 100 * ((plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan))
+    return dx.ewm(alpha=1 / period, adjust=False).mean().fillna(0.0)
+
+
+def fetch_angel_candles(exchange, symbol_token, interval="FIVE_MINUTE", days=5):
+    """Fetch OHLCV historical candles from Angel One SmartAPI."""
+    smart = get_smart_api()
+    if smart is None:
         return pd.DataFrame()
 
     now_ist = datetime.now(IST)
-    from_dt = (now_ist - timedelta(days=days)).replace(hour=9, minute=15, second=0, microsecond=0)
+    from_dt = (now_ist - timedelta(days=days)).strftime("%Y-%m-%d 09:15")
+    to_dt = now_ist.strftime("%Y-%m-%d %H:%M")
 
-    payload = {
+    params = {
         "exchange": exchange,
-        "symboltoken": symbol_token,
+        "symboltoken": str(symbol_token),
         "interval": interval,
-        "fromdate": from_dt.strftime("%Y-%m-%d %H:%M"),
-        "todate": now_ist.strftime("%Y-%m-%d %H:%M"),
+        "fromdate": from_dt,
+        "todate": to_dt,
     }
-
-    url = "https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData"
     try:
-        res = requests.post(url, json=payload, headers=headers, timeout=10).json()
-        if not res.get("status"):
-            _ANGEL_SESSION["headers"] = None
-            headers = get_angel_headers()
-            if headers:
-                res = requests.post(url, json=payload, headers=headers, timeout=10).json()
-
-        data = res.get("data")
-        if not res.get("status") or not data:
+        resp = smart.getCandleData(params)
+        if not resp or not resp.get("status") or not resp.get("data"):
             return pd.DataFrame()
 
-        df = pd.DataFrame(data, columns=["Timestamp", "Open", "High", "Low", "Close", "Volume"])
+        df = pd.DataFrame(
+            resp["data"],
+            columns=["Timestamp", "Open", "High", "Low", "Close", "Volume"],
+        )
         df["Timestamp"] = pd.to_datetime(df["Timestamp"])
         df.set_index("Timestamp", inplace=True)
         for col in ["Open", "High", "Low", "Close", "Volume"]:
             df[col] = pd.to_numeric(df[col], errors="coerce")
-        return df.dropna()
-    except Exception:
+        df.dropna(subset=["Open", "High", "Low", "Close"], inplace=True)
+        return df
+    except Exception as e:
+        print(f"Candle fetch error ({symbol_token}): {e}")
         return pd.DataFrame()
 
 
-def calc_rsi(series, period=14):
-    delta = series.diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-    rs = gain / loss
-    return 100 - (100 / (1 + rs))
-
-
-def calc_intraday_vwap(today_df):
-    tp = (today_df["High"] + today_df["Low"] + today_df["Close"]) / 3.0
-    vol_sum = today_df["Volume"].sum() if "Volume" in today_df.columns else 0
-    if vol_sum > 0:
-        vwap_series = (tp * today_df["Volume"]).cumsum() / today_df["Volume"].cumsum()
-    else:
-        vwap_series = tp.expanding().mean()
-    return round(float(vwap_series.iloc[-1]), 2)
-
-
-def scan_index_momentum(index_name, target_rs=1600, sl_rs=800):
-    cfg = INDEX_CONFIG[index_name]
-    lot = cfg["lot"]
-    req_pts = round(target_rs / lot, 2)
-    sl_pts = round(sl_rs / lot, 2)
-
-    df = fetch_angel_candles(cfg["exch_spot"], cfg["token"], interval="FIVE_MINUTE", days=4)
-    if df.empty or len(df) < 15:
-        return None
-
-    df["RSI"] = calc_rsi(df["Close"], 14)
-    df["EMA_9"] = df["Close"].ewm(span=9, adjust=False).mean()
-    df["EMA_21"] = df["Close"].ewm(span=21, adjust=False).mean()
-
-    curr_price = round(float(df["Close"].iloc[-1]), 2)
-    ema9 = float(df["EMA_9"].iloc[-1])
-    ema21 = float(df["EMA_21"].iloc[-1])
-    ema9_3ago = float(df["EMA_9"].iloc[-4])
-    ema21_3ago = float(df["EMA_21"].iloc[-4])
-    rsi = round(float(df["RSI"].iloc[-1]), 2)
-
-    recent_high = round(float(df["High"].iloc[-4:-1].max()), 2)
-    recent_low = round(float(df["Low"].iloc[-4:-1].min()), 2)
-
-    today_str = df.index[-1].strftime("%Y-%m-%d")
-    today_df = df[df.index.strftime("%Y-%m-%d") == today_str]
-
-    if len(today_df) >= 3:
-        orb_df = today_df.iloc[:3]
-        orb_high = round(float(orb_df["High"].max()), 2)
-        orb_low = round(float(orb_df["Low"].min()), 2)
-        orb_ready = True
-    else:
-        orb_high = round(float(today_df["High"].max()), 2) if not today_df.empty else curr_price
-        orb_low = round(float(today_df["Low"].min()), 2) if not today_df.empty else curr_price
-        orb_ready = False
-
-    vwap = calc_intraday_vwap(today_df) if not today_df.empty else curr_price
-    vwap_dist_pct = abs(curr_price - vwap) / vwap * 100 if vwap > 0 else 0
-    not_overextended = vwap_dist_pct <= MAX_VWAP_DIST_PCT
-
-    orb_range_pct = ((orb_high - orb_low) / curr_price) * 100 if curr_price > 0 else 0
-    valid_orb_range = orb_ready and (0.08 <= orb_range_pct <= 0.65)
-
-    atm_strike = round(curr_price / cfg["step"]) * cfg["step"]
-
-    signal = "WAIT"
-    side = None
-
-    # Setup 1: 15-Min ORB + VWAP + 9/21 EMA + Tight RSI + VWAP Distance Filter
-    if not_overextended and valid_orb_range and curr_price > orb_high and curr_price > vwap and ema9 > ema21 and 55 <= rsi <= 67:
-        signal = f"BUY {atm_strike} CE (15m ORB+VWAP)"
-        side = "CE"
-    elif not_overextended and valid_orb_range and curr_price < orb_low and curr_price < vwap and ema9 < ema21 and 33 <= rsi <= 45:
-        signal = f"BUY {atm_strike} PE (15m ORB+VWAP)"
-        side = "PE"
-    # Setup 2: Fresh 9/21 EMA Crossover + 15-Min Breakout + VWAP + Tight RSI + VWAP Distance Filter
-    elif not_overextended and ema9_3ago <= ema21_3ago and ema9 > ema21 and curr_price > recent_high and curr_price > vwap and 56 <= rsi <= 67:
-        signal = f"BUY {atm_strike} CE (EMA+VWAP)"
-        side = "CE"
-    elif not_overextended and ema9_3ago >= ema21_3ago and ema9 < ema21 and curr_price < recent_low and curr_price < vwap and 33 <= rsi <= 44:
-        signal = f"BUY {atm_strike} PE (EMA+VWAP)"
-        side = "PE"
-
-    # Agar signal aaye toh exact live option LTP & capital calculate karo
-    opt_symbol, opt_token, opt_ltp, req_capital = None, None, None, None
-    if side:
-        opt_symbol, opt_token = find_nearest_option_contract(index_name, atm_strike, side)
-        if opt_symbol and opt_token:
-            opt_ltp = fetch_angel_ltp(cfg["exch"], opt_symbol, opt_token)
-            if opt_ltp:
-                req_capital = round(opt_ltp * lot, 2)
-
-    return {
-        "index": index_name, "spot": curr_price, "lot": lot,
-        "req_pts": req_pts, "sl_pts": sl_pts,
-        "orb_high": orb_high, "orb_low": orb_low, "vwap": vwap,
-        "vwap_dist_pct": round(vwap_dist_pct, 2),
-        "rsi": rsi, "atm_strike": atm_strike,
-        "signal": signal, "side": side, "exch": cfg["exch"],
-        "opt_symbol": opt_symbol, "opt_token": opt_token,
-        "opt_ltp": opt_ltp, "req_capital": req_capital,
-    }
-
-
 def load_trades():
+    """Load paper trades CSV with required Setup 4.1 columns."""
     cols = [
         "Date", "Time", "Mode", "Index", "Contract", "Side", "Qty",
         "Entry_Spot", "Exit_Spot", "Entry_Opt_LTP", "Exit_Opt_LTP",
-        "Capital_Rs", "Target_Pts", "SL_Pts", "PnL_Rs", "Status"
+        "Capital_Rs", "Target_Pts", "SL_Pts", "BE_Active", "PnL_Rs", "Status",
     ]
-    if os.path.exists(LOG_FILE):
+    if os.path.exists(TRADES_FILE):
         try:
-            df = pd.read_csv(LOG_FILE)
+            df = pd.read_csv(TRADES_FILE)
             for c in cols:
                 if c not in df.columns:
-                    df[c] = ""
+                    df[c] = False if c == "BE_Active" else ""
             return df
         except Exception:
             pass
@@ -319,76 +210,206 @@ def load_trades():
 
 
 def save_trades(df):
-    df.to_csv(LOG_FILE, index=False)
+    """Save paper trades CSV."""
+    try:
+        df.to_csv(TRADES_FILE, index=False)
+    except Exception as e:
+        print(f"Save trades error: {e}")
+
+
+def scan_index_momentum(index_name, target_rs=2000.0, sl_rs=800.0):
+    """
+    Scan index for Setup 4.1 entry signal:
+    15m ORB + VWAP (0.40% dist) + 9/21 EMA + RSI + ADX >= 20
+    """
+    cfg = INDEX_CONFIG.get(index_name)
+    if not cfg:
+        return None
+
+    df = fetch_angel_candles(cfg["exch_spot"], cfg["token"], interval="FIVE_MINUTE", days=5)
+    if df.empty or len(df) < 25:
+        return None
+
+    df["RSI"] = calc_rsi(df["Close"], 14)
+    df["EMA_9"] = df["Close"].ewm(span=9, adjust=False).mean()
+    df["EMA_21"] = df["Close"].ewm(span=21, adjust=False).mean()
+    df["ADX"] = calc_adx(df, 14)
+    df["Date"] = df.index.strftime("%Y-%m-%d")
+
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    day_df = df[df["Date"] == today_str]
+    if len(day_df) < 6:
+        # Fallback to latest available trading day if market just started
+        last_date = df["Date"].iloc[-1]
+        day_df = df[df["Date"] == last_date]
+        if len(day_df) < 6:
+            return None
+
+    orb_df = day_df.iloc[:3]
+    orb_high = float(orb_df["High"].max())
+    orb_low = float(orb_df["Low"].min())
+
+    tp = (day_df["High"] + day_df["Low"] + day_df["Close"]) / 3.0
+    vol_sum = day_df["Volume"].sum() if "Volume" in day_df.columns else 0
+    if vol_sum > 0:
+        vwap_s = (tp * day_df["Volume"]).cumsum() / day_df["Volume"].cumsum()
+    else:
+        vwap_s = tp.expanding().mean()
+
+    row = day_df.iloc[-1]
+    curr_price = float(row["Close"])
+    vwap = float(vwap_s.iloc[-1])
+    ema9 = float(row["EMA_9"])
+    ema21 = float(row["EMA_21"])
+    rsi = float(row["RSI"]) if pd.notna(row["RSI"]) else 50.0
+    adx = float(row["ADX"]) if pd.notna(row["ADX"]) else 0.0
+
+    lot = cfg["lot"]
+    step = cfg["step"]
+    atm_strike = int(round(curr_price / step) * step)
+    req_pts = round(float(target_rs) / lot, 2)
+    sl_pts = round(float(sl_rs) / lot, 2)
+    vwap_dist_pct = abs(curr_price - vwap) / vwap * 100 if vwap > 0 else 0.0
+    orb_range_pct = ((orb_high - orb_low) / curr_price) * 100 if curr_price > 0 else 0.0
+
+    result = {
+        "index": index_name,
+        "spot": round(curr_price, 2),
+        "vwap": round(vwap, 2),
+        "vwap_dist_pct": round(vwap_dist_pct, 2),
+        "rsi": round(rsi, 1),
+        "adx": round(adx, 1),
+        "lot": lot,
+        "atm_strike": atm_strike,
+        "req_pts": req_pts,
+        "sl_pts": sl_pts,
+        "opt_ltp": None,
+        "req_capital": None,
+        "side": None,
+        "signal": None,
+    }
+
+    # Setup 4.1 Filters
+    if adx < MIN_ADX:
+        return result
+    if vwap_dist_pct > MAX_VWAP_DIST_PCT or not (0.08 <= orb_range_pct <= 0.65):
+        return result
+
+    ema9_3ago = float(day_df["EMA_9"].iloc[-4]) if len(day_df) >= 4 else ema9
+    ema21_3ago = float(day_df["EMA_21"].iloc[-4]) if len(day_df) >= 4 else ema21
+    recent_high = float(day_df["High"].iloc[-4:-1].max())
+    recent_low = float(day_df["Low"].iloc[-4:-1].min())
+
+    if curr_price > orb_high and curr_price > vwap and ema9 > ema21 and 55 <= rsi <= 67:
+        result["side"] = "CE"
+        result["signal"] = "15m ORB + VWAP + EMA Bullish (CE)"
+    elif curr_price < orb_low and curr_price < vwap and ema9 < ema21 and 33 <= rsi <= 45:
+        result["side"] = "PE"
+        result["signal"] = "15m ORB + VWAP + EMA Bearish (PE)"
+    elif ema9_3ago <= ema21_3ago and ema9 > ema21 and curr_price > recent_high and curr_price > vwap and 56 <= rsi <= 67:
+        result["side"] = "CE"
+        result["signal"] = "Fresh EMA Cross + Breakout (CE)"
+    elif ema9_3ago >= ema21_3ago and ema9 < ema21 and curr_price < recent_low and curr_price < vwap and 33 <= rsi <= 44:
+        result["side"] = "PE"
+        result["signal"] = "Fresh EMA Cross + Breakdown (PE)"
+
+    return result
 
 
 def update_open_paper_trades(spot_map, tg_token="", tg_chat=""):
+    """
+    Update open paper trades using spot_map and delta estimate (0.52).
+    Includes Setup 4.1 Trailing BE @ ₹900 profit (+₹100 charge buffer).
+    """
     df = load_trades()
-    if df.empty:
+    if df.empty or "OPEN" not in df["Status"].values:
         return df, False
-    changed = False
+
     just_closed = False
+    changed = False
+
     for i, row in df.iterrows():
-        if row["Status"] == "OPEN":
-            idx_name = row["Index"]
-            curr_spot = spot_map.get(idx_name)
-            if not curr_spot:
-                continue
+        if row["Status"] != "OPEN":
+            continue
 
-            # Real Option LTP check (agar Entry_Opt_LTP aur Contract available ho)
-            opt_pts_move = None
-            entry_ltp = row.get("Entry_Opt_LTP")
-            if pd.notna(entry_ltp) and str(entry_ltp).strip() != "":
-                try:
-                    entry_ltp_val = float(entry_ltp)
-                    exch = INDEX_CONFIG[idx_name]["exch"]
-                    contract = str(row["Contract"])
-                    # Simple contract lookup agar symbol format matches
-                    strike = int(''.join(filter(str.isdigit, contract))) if any(c.isdigit() for c in contract) else None
-                    if strike:
-                        sym, tok = find_nearest_option_contract(idx_name, strike, row["Side"])
-                        if sym and tok:
-                            curr_ltp = fetch_angel_ltp(exch, sym, tok)
-                            if curr_ltp:
-                                opt_pts_move = round(curr_ltp - entry_ltp_val, 2)
-                                df.at[i, "Exit_Opt_LTP"] = curr_ltp
-                except Exception:
-                    opt_pts_move = None
+        idx = row["Index"]
+        if idx not in spot_map:
+            continue
 
-            # Fallback: agar live LTP na mile toh delta estimate
-            if opt_pts_move is None:
-                entry_spot = float(row["Entry_Spot"])
-                spot_move = (curr_spot - entry_spot) if row["Side"] == "CE" else (entry_spot - curr_spot)
-                opt_pts_move = round(spot_move * 0.52, 2)
+        curr_spot = float(spot_map[idx])
+        entry_spot = float(row["Entry_Spot"])
+        side = str(row["Side"])
+        lot = float(row["Qty"])
+        target_pts = float(row["Target_Pts"])
+        sl_pts = float(row["SL_Pts"])
 
-            pnl = round(opt_pts_move * int(row["Qty"]), 2)
-            df.at[i, "Exit_Spot"] = curr_spot
-            df.at[i, "PnL_Rs"] = pnl
+        raw_be = row.get("BE_Active", False)
+        be_active = str(raw_be).strip().lower() == "true"
 
-            if opt_pts_move >= float(row["Target_Pts"]):
-                final_pnl = round(float(row["Target_Pts"]) * int(row["Qty"]), 2)
-                df.at[i, "Status"] = "TARGET HIT ✅"
-                df.at[i, "PnL_Rs"] = final_pnl
-                just_closed = True
-                send_telegram_alert(tg_token, tg_chat, f"🎯 *TARGET HIT!* ✅\nIndex: *{idx_name} {row['Contract']}*\nProfit: *+₹{final_pnl}*")
-            elif opt_pts_move <= -float(row["SL_Pts"]):
-                final_loss = round(-float(row["SL_Pts"]) * int(row["Qty"]), 2)
-                df.at[i, "Status"] = "SL HIT ❌"
+        spot_move = (curr_spot - entry_spot) if side == "CE" else (entry_spot - curr_spot)
+        move_pts = round(spot_move * DELTA_EST, 2)
+        curr_pnl = round(move_pts * lot, 2)
+
+        be_trigger_pts = round(BE_TRIGGER_RS / lot, 2)
+        be_buffer_pts = round(BE_BUFFER_RS / lot, 2)
+
+        df.at[i, "Exit_Spot"] = round(curr_spot, 2)
+        df.at[i, "PnL_Rs"] = curr_pnl
+        changed = True
+
+        # 1. Activate BE @ ₹900 profit (shift SL to Entry + ₹100 buffer)
+        if not be_active and move_pts >= be_trigger_pts:
+            df.at[i, "BE_Active"] = True
+            be_active = True
+            send_telegram_alert(
+                tg_token,
+                tg_chat,
+                f"🛡️ *BE ACTIVATED (₹900+ Profit)*\n"
+                f"{idx} `{row['Contract']}` ka SL ab *Entry + ₹100* par shift ho gaya hai!",
+            )
+
+        # 2. Check Target Hit
+        if move_pts >= target_pts:
+            final_pnl = round(target_pts * lot, 2)
+            df.at[i, "PnL_Rs"] = final_pnl
+            df.at[i, "Status"] = "TARGET HIT 🎯"
+            just_closed = True
+            send_telegram_alert(
+                tg_token,
+                tg_chat,
+                f"🎯 *TARGET HIT! (Setup 4.1)*\n"
+                f"{idx} `{row['Contract']}`\n"
+                f"Profit: *+₹{final_pnl:,.0f}*",
+            )
+            continue
+
+        # 3. Check SL / BE Buffer Exit
+        eff_sl_pts = be_buffer_pts if be_active else -sl_pts
+        if move_pts <= eff_sl_pts:
+            if be_active:
+                df.at[i, "PnL_Rs"] = BE_BUFFER_RS
+                df.at[i, "Status"] = "BE EXIT 🛡️"
+                send_telegram_alert(
+                    tg_token,
+                    tg_chat,
+                    f"🛡️ *BE EXIT (Charges Covered)*\n"
+                    f"{idx} `{row['Contract']}`\n"
+                    f"Exit P&L: *+₹{int(BE_BUFFER_RS)}* (Brokerage cover!)",
+                )
+            else:
+                final_loss = -round(sl_pts * lot, 2)
                 df.at[i, "PnL_Rs"] = final_loss
-                just_closed = True
-                send_telegram_alert(tg_token, tg_chat, f"🛑 *STOP-LOSS HIT!* ❌\nIndex: *{idx_name} {row['Contract']}*\nLoss: *₹{final_loss}*")
-            changed = True
+                df.at[i, "Status"] = "SL HIT 🔴"
+                send_telegram_alert(
+                    tg_token,
+                    tg_chat,
+                    f"🔴 *SL HIT*\n"
+                    f"{idx} `{row['Contract']}`\n"
+                    f"Loss: *₹{final_loss:,.0f}*",
+                )
+            just_closed = True
+
     if changed:
         save_trades(df)
+
     return df, just_closed
-
-
-def fetch_angel_positions_and_trades(headers):
-    try:
-        pos_url = "https://apiconnect.angelone.in/rest/secure/angelbroking/order/v1/getPosition"
-        res = requests.get(pos_url, headers=headers, timeout=8).json()
-        if res.get("status") and res.get("data"):
-            return res["data"], None
-        return [], "Aaj Angel One mein koi F&O position nahi hai."
-    except Exception as e:
-        return None, str(e)
