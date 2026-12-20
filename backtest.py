@@ -11,21 +11,24 @@ from bot_engine import (
 
 IST = timezone(timedelta(hours=5, minutes=30))
 BACKTEST_DAYS = 60
-TOP_INDICES = ["NIFTY", "FINNIFTY", "SENSEX"]  # Best 3 performers
-MAX_TRADES_PER_DAY = 3                         # Over-trading rokne ke liye
-EST_CHARGE_PER_TRADE = 60.0                    # ~₹60 brokerage + STT + GST estimate
-COOLDOWN_CANDLES = 2                           # 2 x 5-min = 10 min cooldown
+TOP_INDICES = ["NIFTY", "SENSEX"]   # Best consistent net performers
+MAX_TRADES_PER_DAY = 10             # Limit hata di taaki trending moves miss na hon
+TARGET_RS = 2000.0                  # 1:2.5 Risk:Reward (SL ₹800, Target ₹2,000)
+SL_RS = 800.0
+EST_CHARGE_PER_TRADE = 60.0         # ~₹60 brokerage + STT + GST estimate
+START_CANDLE_IDX = 6                # 9:45 AM se entry (pehli 6 five-min candles skip)
+COOLDOWN_CANDLES = 2                # 10 min cooldown
 
 
 def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_DAY):
     cfg = INDEX_CONFIG[index_name]
     lot = cfg["lot"]
-    target_pts = round(cfg["target_rs"] / lot, 2)
-    sl_pts = round(cfg["sl_rs"] / lot, 2)
+    target_pts = round(TARGET_RS / lot, 2)
+    sl_pts = round(SL_RS / lot, 2)
 
     df = fetch_angel_candles(cfg["exch_spot"], cfg["token"], interval="FIVE_MINUTE", days=days)
     if df.empty or len(df) < 30:
-        return {"index": index_name, "trades": 0, "wins": 0, "losses": 0, "win_rate": 0.0, "gross_pnl": 0.0, "net_pnl": 0.0}
+        return {"index": index_name, "trades": 0, "wins": 0, "losses": 0, "win_rate": 0.0, "gross_pnl": 0.0, "charges": 0.0, "net_pnl": 0.0}
 
     df["RSI"] = calc_rsi(df["Close"], 14)
     df["EMA_9"] = df["Close"].ewm(span=9, adjust=False).mean()
@@ -35,13 +38,15 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
     trades = []
 
     for date_str, day_df in df.groupby("Date"):
-        if len(day_df) < 6:
+        if len(day_df) <= START_CANDLE_IDX + 2:
             continue
 
+        # 15-min ORB (9:15 - 9:30 AM)
         orb_df = day_df.iloc[:3]
         orb_high = float(orb_df["High"].max())
         orb_low = float(orb_df["Low"].min())
 
+        # Intraday VWAP
         tp = (day_df["High"] + day_df["Low"] + day_df["Close"]) / 3.0
         vol_sum = day_df["Volume"].sum() if "Volume" in day_df.columns else 0
         if vol_sum > 0:
@@ -53,7 +58,7 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
         open_trade = None
         last_exit_idx = -99
 
-        for i in range(3, len(day_df)):
+        for i in range(START_CANDLE_IDX, len(day_df)):
             row = day_df.iloc[i]
             curr_price = float(row["Close"])
             curr_high = float(row["High"])
@@ -72,11 +77,11 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
                     adv_move = (open_trade["entry"] - curr_high) * 0.52
 
                 if adv_move <= -sl_pts:
-                    trades.append({"date": date_str, "side": open_trade["side"], "result": "LOSS", "pnl": -cfg["sl_rs"]})
+                    trades.append({"date": date_str, "side": open_trade["side"], "result": "LOSS", "pnl": -SL_RS})
                     open_trade = None
                     last_exit_idx = i
                 elif fav_move >= target_pts:
-                    trades.append({"date": date_str, "side": open_trade["side"], "result": "WIN", "pnl": cfg["target_rs"]})
+                    trades.append({"date": date_str, "side": open_trade["side"], "result": "WIN", "pnl": TARGET_RS})
                     open_trade = None
                     last_exit_idx = i
                 elif i == len(day_df) - 1:
@@ -138,8 +143,8 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
 
 def main():
     lines = [
-        f"📊 *Optimized Backtest ({BACKTEST_DAYS} Days)*",
-        f"Rules: Top 3 | Max {MAX_TRADES_PER_DAY}/day | 10m Cooldown | ~₹{int(EST_CHARGE_PER_TRADE)}/trade charge\n",
+        f"📊 *1:2.5 RR Backtest ({BACKTEST_DAYS} Days)*",
+        f"Rules: NIFTY+SENSEX | Start 9:45 AM | SL ₹{int(SL_RS)} / TGT ₹{int(TARGET_RS)} | ~₹{int(EST_CHARGE_PER_TRADE)} chg\n",
     ]
     g_trades = g_wins = 0
     g_gross = g_charges = g_net = 0.0
