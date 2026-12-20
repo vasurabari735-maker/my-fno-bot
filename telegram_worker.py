@@ -17,7 +17,7 @@ TRADE_SL_RS = 800.0                                              # Fixed SL ₹8
 DAILY_MAX_LOSS = float(os.environ.get("DAILY_MAX_LOSS", "1600")) # 2 SL max kill-switch
 MAX_TRADES = int(os.environ.get("MAX_TRADES_DAY", "10"))
 COOLDOWN_MINUTES = 10
-ACTIVE_INDICES = ["NIFTY", "SENSEX"]                             # Best 2 net performers
+ACTIVE_INDICES = ["NIFTY", "SENSEX"]                             # Setup 4.1 winners
 
 IST = timezone(timedelta(hours=5, minutes=30))
 bot_running = True
@@ -53,12 +53,12 @@ def is_scan_window(now_ist):
     if now_ist.weekday() >= 5:
         return False
     mins = now_ist.hour * 60 + now_ist.minute
-    return (9 * 60 + 45) <= mins <= (15 * 60 + 25)  # 9:45 AM se 3:25 PM
+    return (9 * 60 + 45) <= mins <= (15 * 60 + 25)
 
 def can_take_new_entry(now_ist):
     global last_exit_time
     mins = now_ist.hour * 60 + now_ist.minute
-    if not ((9 * 60 + 45) <= mins <= (15 * 60 + 0)):  # Opening noise skip (9:45 AM start)
+    if not ((9 * 60 + 45) <= mins <= (15 * 60 + 0)):
         return False
     if last_exit_time is not None:
         elapsed_mins = (now_ist - last_exit_time).total_seconds() / 60.0
@@ -87,10 +87,10 @@ def check_telegram_commands():
 
             if text == "/startbot":
                 bot_running = True
-                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "▶️ *Background Bot STARTED!* (NIFTY+SENSEX | 9:45 AM | 1:2.5 RR)")
+                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "▶️ *Bot STARTED!* (Setup 4.1: NIFTY+SENSEX | ADX>=20 | BE @₹900 (+₹100) | 1:2.5 RR)")
             elif text == "/stopbot":
                 bot_running = False
-                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "🛑 *Background Bot STOPPED!*")
+                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "🛑 *Bot STOPPED!*")
             elif text == "/exitall":
                 df = load_trades()
                 if not df.empty and "OPEN" in df["Status"].values:
@@ -107,10 +107,10 @@ def check_telegram_commands():
                 t_pnl = round(float(pd.to_numeric(t_df["PnL_Rs"], errors="coerce").sum()), 2) if not t_df.empty else 0.0
                 open_n = len(t_df[t_df["Status"] == "OPEN"]) if not t_df.empty else 0
                 status_txt = (
-                    f"📊 *F&O Bot Live Status*\n"
+                    f"📊 *F&O Bot Live Status (Setup 4.1)*\n"
                     f"State: *{'🟢 ACTIVE' if bot_running else '🔴 PAUSED'}*\n"
-                    f"Strategy: *NIFTY+SENSEX | 9:45 AM | 1:2.5 RR*\n"
-                    f"Target/SL: *₹{int(TRADE_TARGET_RS)} / ₹{int(TRADE_SL_RS)}*\n"
+                    f"Rules: *NIFTY+SENSEX | 9:45 AM | ADX>=20 | BE @₹900 (+₹100)*\n"
+                    f"Target/SL: *₹{int(TRADE_TARGET_RS)} / ₹{int(TRADE_SL_RS)} (1:2.5 RR)*\n"
                     f"Today's P&L: *₹{t_pnl:+,.0f}*\n"
                     f"Today's Trades: *{len(t_df)} / {MAX_TRADES}* (Open: {open_n})"
                 )
@@ -125,7 +125,7 @@ def check_telegram_commands():
 def run_worker():
     global bot_running, last_exit_time
     threading.Thread(target=start_health_server, daemon=True).start()
-    print("🚀 24/7 Telegram F&O Worker (NIFTY+SENSEX | 9:45 AM | 1:2.5 RR) Started...")
+    print("🚀 24/7 Telegram F&O Worker (Setup 4.1: ADX>=20 + BE @₹900/+₹100) Started...")
 
     while True:
         check_telegram_commands()
@@ -175,6 +175,7 @@ def run_worker():
                             "Exit_Opt_LTP": sig.get("opt_ltp") or "",
                             "Capital_Rs": sig.get("req_capital") or "",
                             "Target_Pts": sig["req_pts"], "SL_Pts": sig["sl_pts"],
+                            "BE_Active": False,
                             "PnL_Rs": 0.0, "Status": "OPEN"
                         }])
                         trades_df = pd.concat([trades_df, new_row], ignore_index=True)
@@ -182,13 +183,13 @@ def run_worker():
 
                         opt_line = f"Opt LTP: `₹{sig['opt_ltp']}` | Capital: `₹{sig['req_capital']:,.0f}`\n" if sig.get("opt_ltp") and sig.get("req_capital") else ""
                         msg = (
-                            f"⚡ *AUTO TRADE ENTRY (Paper)*\n"
+                            f"⚡ *AUTO TRADE ENTRY (Setup 4.1 Paper)*\n"
                             f"Index: *{sig['index']}* | *{sig['signal']}*\n"
                             f"Spot: `{sig['spot']}` | VWAP: `{sig['vwap']}` ({sig.get('vwap_dist_pct', 0)}%)\n"
                             f"{opt_line}"
-                            f"Lot: `{sig['lot']}` | RSI: `{sig['rsi']}`\n"
+                            f"Lot: `{sig['lot']}` | RSI: `{sig['rsi']}` | ADX: `{sig.get('adx', '-')}`\n"
                             f"🎯 Target: `+{sig['req_pts']} pts` (₹{int(TRADE_TARGET_RS)})\n"
-                            f"🛡️ SL: `-{sig['sl_pts']} pts` (₹{int(TRADE_SL_RS)})"
+                            f"🛡️ SL: `-{sig['sl_pts']} pts` (₹{int(TRADE_SL_RS)}) | BE @₹900 (+₹100)"
                         )
                         send_telegram_alert(TG_TOKEN, TG_CHAT_ID, msg)
                         break
