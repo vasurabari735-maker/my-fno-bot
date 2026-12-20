@@ -16,7 +16,8 @@ IST = timezone(timedelta(hours=5, minutes=30))
 BACKTEST_DAYS = 365                 # Poora 1 saal
 CHUNK_DAYS = 90                     # Angel One SmartAPI safe chunk size
 TOP_INDICES = ["NIFTY", "SENSEX"]
-MAX_TRADES_PER_DAY = 10
+MAX_TRADES_PER_DAY = 4              # Overtrading rokne ke liye max 4 trades/day
+DAILY_MAX_LOSS = 1600.0             # Daily kill-switch (2 SL max)
 TARGET_RS = 2000.0
 SL_RS = 800.0
 BE_TRIGGER_RS = 900.0               # ₹900 profit par BE activate
@@ -62,7 +63,7 @@ def fetch_angel_candles_chunked(exchange, symbol_token, interval="FIVE_MINUTE", 
             print(f"Chunk fetch error ({symbol_token}): {e}")
 
         end_dt = chunk_start - timedelta(minutes=1)
-        time.sleep(0.4)  # API rate-limit friendly delay
+        time.sleep(0.4)
 
     if not all_frames:
         return pd.DataFrame()
@@ -117,6 +118,7 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
             vwap_s = tp.expanding().mean()
 
         day_trades = 0
+        day_pnl = 0.0
         open_trade = None
         last_exit_idx = -99
 
@@ -143,13 +145,18 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
 
                 if adv_move <= curr_sl_pts:
                     if open_trade["be_active"]:
-                        trades.append({"date": date_str, "index": index_name, "side": open_trade["side"], "result": "BE", "pnl": BE_BUFFER_RS})
+                        pnl = BE_BUFFER_RS
+                        trades.append({"date": date_str, "index": index_name, "side": open_trade["side"], "result": "BE", "pnl": pnl})
                     else:
-                        trades.append({"date": date_str, "index": index_name, "side": open_trade["side"], "result": "LOSS", "pnl": -SL_RS})
+                        pnl = -SL_RS
+                        trades.append({"date": date_str, "index": index_name, "side": open_trade["side"], "result": "LOSS", "pnl": pnl})
+                    day_pnl += pnl
                     open_trade = None
                     last_exit_idx = i
                 elif fav_move >= target_pts:
-                    trades.append({"date": date_str, "index": index_name, "side": open_trade["side"], "result": "WIN", "pnl": TARGET_RS})
+                    pnl = TARGET_RS
+                    trades.append({"date": date_str, "index": index_name, "side": open_trade["side"], "result": "WIN", "pnl": pnl})
+                    day_pnl += pnl
                     open_trade = None
                     last_exit_idx = i
                 elif ENABLE_TRAILING_BE and not open_trade["be_active"] and fav_move >= be_trigger_pts:
@@ -159,11 +166,15 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
                     pnl = round(close_move * DELTA_EST * lot, 2)
                     res_lbl = "WIN" if pnl > 0 else ("BE" if pnl == 0 else "LOSS")
                     trades.append({"date": date_str, "index": index_name, "side": open_trade["side"], "result": res_lbl, "pnl": pnl})
+                    day_pnl += pnl
                     open_trade = None
                     last_exit_idx = i
                 continue
 
+            # Daily Risk Guards
             if day_trades >= max_trades_day:
+                continue
+            if day_pnl <= -DAILY_MAX_LOSS:
                 continue
             if (i - last_exit_idx) < COOLDOWN_CANDLES:
                 continue
@@ -219,8 +230,8 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
 
 def main():
     lines = [
-        f"📊 *Setup 4.1 — 1 Year Backtest ({BACKTEST_DAYS} Days)*",
-        f"Rules: NIFTY+SENSEX | ADX>={int(MIN_ADX)} | BE @₹{int(BE_TRIGGER_RS)} (+₹{int(BE_BUFFER_RS)}) | 9:45 AM | TGT ₹{int(TARGET_RS)}\n",
+        f"📊 *Setup 4.1 (Risk-Capped) — 1 Year Backtest*",
+        f"Rules: NIFTY+SENSEX | ADX>={int(MIN_ADX)} | BE @₹{int(BE_TRIGGER_RS)} (+₹{int(BE_BUFFER_RS)}) | Max {MAX_TRADES_PER_DAY}/day | Max Loss -₹{int(DAILY_MAX_LOSS)}\n",
     ]
     g_trades = g_wins = g_be = 0
     g_gross = g_charges = g_net = 0.0
@@ -248,7 +259,6 @@ def main():
         f"*NET P&L: ₹{g_net:,.0f}*"
     )
 
-    # Daily P&L & Drawdown Analysis
     if all_trades:
         t_df = pd.DataFrame(all_trades)
         t_df["net_pnl"] = t_df["pnl"] - EST_CHARGE_PER_TRADE
