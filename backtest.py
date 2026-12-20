@@ -16,11 +16,13 @@ TOP_INDICES = ["NIFTY", "SENSEX"]
 MAX_TRADES_PER_DAY = 10
 TARGET_RS = 2000.0
 SL_RS = 800.0
+BE_TRIGGER_RS = 900.0               # ₹900 profit par BE activate
+BE_BUFFER_RS = 100.0                # ₹100 buffer taaki ~₹60 charges cover hon
 EST_CHARGE_PER_TRADE = 60.0
 START_CANDLE_IDX = 6                # 9:45 AM se entry
 COOLDOWN_CANDLES = 2                # 10 min cooldown
 MIN_ADX = 20.0                      # Sideways market filter (ADX >= 20)
-ENABLE_TRAILING_BE = True           # 1:1 (₹800) par SL cost-to-cost
+ENABLE_TRAILING_BE = True
 
 
 def calc_adx(df, period=14):
@@ -52,7 +54,8 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
     lot = cfg["lot"]
     target_pts = round(TARGET_RS / lot, 2)
     sl_pts = round(SL_RS / lot, 2)
-    be_trigger_pts = sl_pts  # 1:1 (₹800 profit) par SL entry par shift
+    be_trigger_pts = round(BE_TRIGGER_RS / lot, 2)
+    be_buffer_pts = round(BE_BUFFER_RS / lot, 2)
 
     df = fetch_angel_candles(cfg["exch_spot"], cfg["token"], interval="FIVE_MINUTE", days=days)
     if df.empty or len(df) < 30:
@@ -104,12 +107,11 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
                     fav_move = (open_trade["entry"] - curr_low) * 0.52
                     adv_move = (open_trade["entry"] - curr_high) * 0.52
 
-                curr_sl_pts = 0.0 if open_trade["be_active"] else -sl_pts
+                curr_sl_pts = be_buffer_pts if open_trade["be_active"] else -sl_pts
 
-                # Pehle SL/BE check (conservative)
                 if adv_move <= curr_sl_pts:
                     if open_trade["be_active"]:
-                        trades.append({"date": date_str, "side": open_trade["side"], "result": "BE", "pnl": 0.0})
+                        trades.append({"date": date_str, "side": open_trade["side"], "result": "BE", "pnl": BE_BUFFER_RS})
                     else:
                         trades.append({"date": date_str, "side": open_trade["side"], "result": "LOSS", "pnl": -SL_RS})
                     open_trade = None
@@ -184,8 +186,8 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
 
 def main():
     lines = [
-        f"📊 *ADX + Trailing BE Backtest ({BACKTEST_DAYS} Days)*",
-        f"Rules: NIFTY+SENSEX | ADX>={int(MIN_ADX)} | Trail BE @1:1 | 9:45 AM | 1:2.5 RR\n",
+        f"📊 *Setup 4.1 Backtest ({BACKTEST_DAYS} Days)*",
+        f"Rules: NIFTY+SENSEX | ADX>={int(MIN_ADX)} | BE @₹{int(BE_TRIGGER_RS)} (+₹{int(BE_BUFFER_RS)}) | 9:45 AM | TGT ₹{int(TARGET_RS)}\n",
     ]
     g_trades = g_wins = g_be = 0
     g_gross = g_charges = g_net = 0.0
