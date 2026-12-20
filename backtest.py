@@ -16,8 +16,8 @@ IST = timezone(timedelta(hours=5, minutes=30))
 BACKTEST_DAYS = 365                 # Poora 1 saal
 CHUNK_DAYS = 90                     # Angel One SmartAPI safe chunk size
 TOP_INDICES = ["NIFTY", "SENSEX"]
-MAX_TRADES_PER_DAY = 4              # Overtrading rokne ke liye max 4 trades/day
-DAILY_MAX_LOSS = 1600.0             # Daily kill-switch (2 SL max)
+MAX_TRADES_PER_DAY = 4              # Per-index & combined safety cap
+DAILY_MAX_LOSS = 1600.0             # Combined daily kill-switch (NIFTY + SENSEX)
 TARGET_RS = 2000.0
 SL_RS = 800.0
 BE_TRIGGER_RS = 900.0               # ₹900 profit par BE activate
@@ -25,7 +25,9 @@ BE_BUFFER_RS = 100.0                # ₹100 buffer (~₹60 charges cover)
 EST_CHARGE_PER_TRADE = 60.0
 START_CANDLE_IDX = 6                # 9:45 AM se entry
 COOLDOWN_CANDLES = 2                # 10 min cooldown
-MIN_ADX = 20.0
+MIN_ADX = 25.0                      # Strong trend filter
+SKIP_LUNCH_START = "12:00"          # Lunch zone start (IST)
+SKIP_LUNCH_END = "13:15"            # Lunch zone end (IST)
 ENABLE_TRAILING_BE = True
 DELTA_EST = 0.52
 
@@ -88,17 +90,14 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
 
     df = fetch_angel_candles_chunked(cfg["exch_spot"], cfg["token"], interval="FIVE_MINUTE", total_days=days)
     if df.empty or len(df) < 30:
-        return {
-            "index": index_name, "trades": 0, "wins": 0, "losses": 0, "be": 0,
-            "win_rate": 0.0, "gross_pnl": 0.0, "charges": 0.0, "net_pnl": 0.0,
-            "raw_trades": [],
-        }
+        return []
 
     df["RSI"] = calc_rsi(df["Close"], 14)
     df["EMA_9"] = df["Close"].ewm(span=9, adjust=False).mean()
     df["EMA_21"] = df["Close"].ewm(span=21, adjust=False).mean()
     df["ADX"] = calc_adx(df, 14)
     df["Date"] = df.index.strftime("%Y-%m-%d")
+    df["TimeStr"] = df.index.strftime("%H:%M")
 
     trades = []
 
@@ -124,6 +123,7 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
 
         for i in range(START_CANDLE_IDX, len(day_df)):
             row = day_df.iloc[i]
+            t_str = row["TimeStr"]
             curr_price = float(row["Close"])
             curr_high = float(row["High"])
             curr_low = float(row["Low"])
@@ -146,16 +146,25 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
                 if adv_move <= curr_sl_pts:
                     if open_trade["be_active"]:
                         pnl = BE_BUFFER_RS
-                        trades.append({"date": date_str, "index": index_name, "side": open_trade["side"], "result": "BE", "pnl": pnl})
+                        res_lbl = "BE"
                     else:
                         pnl = -SL_RS
-                        trades.append({"date": date_str, "index": index_name, "side": open_trade["side"], "result": "LOSS", "pnl": pnl})
+                        res_lbl = "LOSS"
+                    trades.append({
+                        "date": date_str, "entry_time": open_trade["entry_time"],
+                        "index": index_name, "side": open_trade["side"],
+                        "result": res_lbl, "pnl": pnl,
+                    })
                     day_pnl += pnl
                     open_trade = None
                     last_exit_idx = i
                 elif fav_move >= target_pts:
                     pnl = TARGET_RS
-                    trades.append({"date": date_str, "index": index_name, "side": open_trade["side"], "result": "WIN", "pnl": pnl})
+                    trades.append({
+                        "date": date_str, "entry_time": open_trade["entry_time"],
+                        "index": index_name, "side": open_trade["side"],
+                        "result": "WIN", "pnl": pnl,
+                    })
                     day_pnl += pnl
                     open_trade = None
                     last_exit_idx = i
@@ -165,18 +174,24 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
                     close_move = (curr_price - open_trade["entry"]) if open_trade["side"] == "CE" else (open_trade["entry"] - curr_price)
                     pnl = round(close_move * DELTA_EST * lot, 2)
                     res_lbl = "WIN" if pnl > 0 else ("BE" if pnl == 0 else "LOSS")
-                    trades.append({"date": date_str, "index": index_name, "side": open_trade["side"], "result": res_lbl, "pnl": pnl})
+                    trades.append({
+                        "date": date_str, "entry_time": open_trade["entry_time"],
+                        "index": index_name, "side": open_trade["side"],
+                        "result": res_lbl, "pnl": pnl,
+                    })
                     day_pnl += pnl
                     open_trade = None
                     last_exit_idx = i
                 continue
 
-            # Daily Risk Guards
+            # Filters & Risk Guards
             if day_trades >= max_trades_day:
                 continue
             if day_pnl <= -DAILY_MAX_LOSS:
                 continue
             if (i - last_exit_idx) < COOLDOWN_CANDLES:
+                continue
+            if SKIP_LUNCH_START <= t_str <= SKIP_LUNCH_END:
                 continue
             if adx < MIN_ADX:
                 continue
@@ -202,57 +217,64 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
                 side = "PE"
 
             if side:
-                open_trade = {"entry": curr_price, "side": side, "be_active": False}
+                open_trade = {"entry": curr_price, "entry_time": t_str, "side": side, "be_active": False}
                 day_trades += 1
 
-    total = len(trades)
-    wins = sum(1 for t in trades if t["result"] == "WIN")
-    losses = sum(1 for t in trades if t["result"] == "LOSS")
-    be_cnt = sum(1 for t in trades if t["result"] == "BE")
-    gross_pnl = round(sum(t["pnl"] for t in trades), 2)
-    charges = round(total * EST_CHARGE_PER_TRADE, 2)
-    net_pnl = round(gross_pnl - charges, 2)
-    win_rate = round((wins / total) * 100, 1) if total > 0 else 0.0
+    return trades
 
-    return {
-        "index": index_name,
-        "trades": total,
-        "wins": wins,
-        "losses": losses,
-        "be": be_cnt,
-        "win_rate": win_rate,
-        "gross_pnl": gross_pnl,
-        "charges": charges,
-        "net_pnl": net_pnl,
-        "raw_trades": trades,
-    }
+
+def apply_combined_daily_caps(raw_trades, max_trades_day=MAX_TRADES_PER_DAY, max_loss=DAILY_MAX_LOSS):
+    """Apply combined daily trade & loss kill-switch across NIFTY + SENSEX."""
+    if not raw_trades:
+        return []
+    df = pd.DataFrame(raw_trades).sort_values(["date", "entry_time"])
+    kept = []
+    for _, day_df in df.groupby("date"):
+        day_pnl = 0.0
+        day_cnt = 0
+        for _, row in day_df.iterrows():
+            if day_cnt >= max_trades_day or day_pnl <= -max_loss:
+                break
+            kept.append(row.to_dict())
+            day_pnl += float(row["pnl"])
+            day_cnt += 1
+    return kept
 
 
 def main():
     lines = [
-        f"📊 *Setup 4.1 (Risk-Capped) — 1 Year Backtest*",
-        f"Rules: NIFTY+SENSEX | ADX>={int(MIN_ADX)} | BE @₹{int(BE_TRIGGER_RS)} (+₹{int(BE_BUFFER_RS)}) | Max {MAX_TRADES_PER_DAY}/day | Max Loss -₹{int(DAILY_MAX_LOSS)}\n",
+        f"📊 *Setup 4.2 (All 3 Filters) — 1 Year Backtest*",
+        f"Rules: ADX>={int(MIN_ADX)} | No Lunch ({SKIP_LUNCH_START}-{SKIP_LUNCH_END}) | BE @₹{int(BE_TRIGGER_RS)} (+₹{int(BE_BUFFER_RS)}) | Combined Max {MAX_TRADES_PER_DAY}/day & -₹{int(DAILY_MAX_LOSS)}\n",
     ]
-    g_trades = g_wins = g_be = 0
-    g_gross = g_charges = g_net = 0.0
-    all_trades = []
+    all_raw = []
+    for idx in TOP_INDICES:
+        all_raw.extend(run_backtest(idx))
+
+    all_trades = apply_combined_daily_caps(all_raw)
 
     for idx in TOP_INDICES:
-        res = run_backtest(idx)
-        g_trades += res["trades"]
-        g_wins += res["wins"]
-        g_be += res["be"]
-        g_gross += res["gross_pnl"]
-        g_charges += res["charges"]
-        g_net += res["net_pnl"]
-        all_trades.extend(res["raw_trades"])
+        t_idx = [t for t in all_trades if t["index"] == idx]
+        total = len(t_idx)
+        wins = sum(1 for t in t_idx if t["result"] == "WIN")
+        losses = sum(1 for t in t_idx if t["result"] == "LOSS")
+        be_cnt = sum(1 for t in t_idx if t["result"] == "BE")
+        gross = round(sum(t["pnl"] for t in t_idx), 2)
+        chg = round(total * EST_CHARGE_PER_TRADE, 2)
+        net = round(gross - chg, 2)
+        wr = round((wins / total) * 100, 1) if total > 0 else 0.0
         lines.append(
-            f"*{idx}*: {res['trades']} trades | W:{res['wins']} L:{res['losses']} BE:{res['be']} | "
-            f"WR: *{res['win_rate']}%*\n"
-            f"   Gross: ₹{res['gross_pnl']:,.0f} | Chg: -₹{res['charges']:,.0f} | *Net: ₹{res['net_pnl']:,.0f}*"
+            f"*{idx}*: {total} trades | W:{wins} L:{losses} BE:{be_cnt} | WR: *{wr}%*\n"
+            f"   Gross: ₹{gross:,.0f} | Chg: -₹{chg:,.0f} | *Net: ₹{net:,.0f}*"
         )
 
+    g_trades = len(all_trades)
+    g_wins = sum(1 for t in all_trades if t["result"] == "WIN")
+    g_be = sum(1 for t in all_trades if t["result"] == "BE")
+    g_gross = round(sum(t["pnl"] for t in all_trades), 2)
+    g_charges = round(g_trades * EST_CHARGE_PER_TRADE, 2)
+    g_net = round(g_gross - g_charges, 2)
     overall_wr = round((g_wins / g_trades) * 100, 1) if g_trades > 0 else 0.0
+
     lines.append(
         f"\n*TOTAL (1 Yr)*: {g_trades} trades | BE:{g_be} | WR: *{overall_wr}%*\n"
         f"Gross: ₹{g_gross:,.0f} | Chg: -₹{g_charges:,.0f}\n"
