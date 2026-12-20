@@ -189,3 +189,8 @@ def run_worker():
 
 if __name__ == "__main__":
     run_worker()
+elif text == "/backtest":
+    send_telegram_alert(tg_token, tg_chat, "⏳ Backtest chal raha hai (last 60 days)... 15-20 sec rukein.")
+    import threading, backtest
+    threading.Thread(target=backtest.main, daemon=True).start()
+    
