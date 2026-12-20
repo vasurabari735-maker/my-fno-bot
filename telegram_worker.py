@@ -112,6 +112,10 @@ def check_telegram_commands():
                     f"Today's Trades: *{len(t_df)} / {MAX_TRADES}* (Open: {open_n})"
                 )
                 send_telegram_alert(TG_TOKEN, TG_CHAT_ID, status_txt)
+            elif text == "/backtest":
+                send_telegram_alert(TG_TOKEN, TG_CHAT_ID, "⏳ Backtest chal raha hai (last 60 days)... 15-20 sec rukein.")
+                import backtest
+                threading.Thread(target=backtest.main, daemon=True).start()
     except Exception:
         pass
 
@@ -189,8 +193,3 @@ def run_worker():
 
 if __name__ == "__main__":
     run_worker()
-elif text == "/backtest":
-    send_telegram_alert(tg_token, tg_chat, "⏳ Backtest chal raha hai (last 60 days)... 15-20 sec rukein.")
-    import threading, backtest
-    threading.Thread(target=backtest.main, daemon=True).start()
-    
