@@ -13,7 +13,7 @@ TRADES_FILE = "paper_trades.csv"
 
 # Angel One SmartAPI credentials (Environment Variables)
 API_KEY = os.environ.get("ANGEL_API_KEY", "").strip()
-CLIENT_CODE = os.environ.get("ANGEL_CLIENT_CODE", "").strip()
+CLIENT_CODE = os.environ.get("ANGEL_CLIENT_ID", "").strip()
 PIN = os.environ.get("ANGEL_PIN", "").strip()
 TOTP_SECRET = os.environ.get("ANGEL_TOTP_SECRET", "").strip()
 
