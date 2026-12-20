@@ -1,52 +1,80 @@
 import os
+import time
 import pandas as pd
 import numpy as np
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from bot_engine import (
     INDEX_CONFIG,
     MAX_VWAP_DIST_PCT,
-    fetch_angel_candles,
+    get_smart_api,
     calc_rsi,
+    calc_adx,
     send_telegram_alert,
 )
 
 IST = timezone(timedelta(hours=5, minutes=30))
-BACKTEST_DAYS = 60
+BACKTEST_DAYS = 365                 # Poora 1 saal
+CHUNK_DAYS = 90                     # Angel One SmartAPI safe chunk size
 TOP_INDICES = ["NIFTY", "SENSEX"]
 MAX_TRADES_PER_DAY = 10
 TARGET_RS = 2000.0
 SL_RS = 800.0
 BE_TRIGGER_RS = 900.0               # ₹900 profit par BE activate
-BE_BUFFER_RS = 100.0                # ₹100 buffer taaki ~₹60 charges cover hon
+BE_BUFFER_RS = 100.0                # ₹100 buffer (~₹60 charges cover)
 EST_CHARGE_PER_TRADE = 60.0
 START_CANDLE_IDX = 6                # 9:45 AM se entry
 COOLDOWN_CANDLES = 2                # 10 min cooldown
-MIN_ADX = 20.0                      # Sideways market filter (ADX >= 20)
+MIN_ADX = 20.0
 ENABLE_TRAILING_BE = True
+DELTA_EST = 0.52
 
 
-def calc_adx(df, period=14):
-    high = df["High"]
-    low = df["Low"]
-    close = df["Close"]
+def fetch_angel_candles_chunked(exchange, symbol_token, interval="FIVE_MINUTE", total_days=BACKTEST_DAYS, chunk_days=CHUNK_DAYS):
+    """Fetch 1 year of 5-minute candles using 90-day chunks."""
+    smart = get_smart_api()
+    if smart is None:
+        return pd.DataFrame()
 
-    plus_dm = high.diff()
-    minus_dm = -low.diff()
-    plus_dm = np.where((plus_dm > minus_dm) & (plus_dm > 0), plus_dm, 0.0)
-    minus_dm = np.where((minus_dm > plus_dm) & (minus_dm > 0), minus_dm, 0.0)
+    now_ist = datetime.now(IST)
+    end_dt = now_ist
+    start_limit = now_ist - timedelta(days=total_days)
+    all_frames = []
 
-    tr1 = high - low
-    tr2 = (high - close.shift(1)).abs()
-    tr3 = (low - close.shift(1)).abs()
-    tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    while end_dt > start_limit:
+        chunk_start = max(start_limit, end_dt - timedelta(days=chunk_days))
+        params = {
+            "exchange": exchange,
+            "symboltoken": str(symbol_token),
+            "interval": interval,
+            "fromdate": chunk_start.strftime("%Y-%m-%d 09:15"),
+            "todate": end_dt.strftime("%Y-%m-%d %H:%M"),
+        }
+        try:
+            resp = smart.getCandleData(params)
+            if resp and resp.get("status") and resp.get("data"):
+                df_c = pd.DataFrame(
+                    resp["data"],
+                    columns=["Timestamp", "Open", "High", "Low", "Close", "Volume"],
+                )
+                df_c["Timestamp"] = pd.to_datetime(df_c["Timestamp"])
+                all_frames.append(df_c)
+        except Exception as e:
+            print(f"Chunk fetch error ({symbol_token}): {e}")
 
-    atr = tr.ewm(alpha=1 / period, adjust=False).mean()
-    plus_di = 100 * (pd.Series(plus_dm, index=df.index).ewm(alpha=1 / period, adjust=False).mean() / atr.replace(0, np.nan))
-    minus_di = 100 * (pd.Series(minus_dm, index=df.index).ewm(alpha=1 / period, adjust=False).mean() / atr.replace(0, np.nan))
+        end_dt = chunk_start - timedelta(minutes=1)
+        time.sleep(0.4)  # API rate-limit friendly delay
 
-    dx = 100 * ((plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan))
-    adx = dx.ewm(alpha=1 / period, adjust=False).mean()
-    return adx.fillna(0)
+    if not all_frames:
+        return pd.DataFrame()
+
+    df = pd.concat(all_frames, ignore_index=True)
+    df.drop_duplicates(subset=["Timestamp"], inplace=True)
+    df.sort_values("Timestamp", inplace=True)
+    df.set_index("Timestamp", inplace=True)
+    for col in ["Open", "High", "Low", "Close", "Volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df.dropna(subset=["Open", "High", "Low", "Close"], inplace=True)
+    return df
 
 
 def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_DAY):
@@ -57,9 +85,13 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
     be_trigger_pts = round(BE_TRIGGER_RS / lot, 2)
     be_buffer_pts = round(BE_BUFFER_RS / lot, 2)
 
-    df = fetch_angel_candles(cfg["exch_spot"], cfg["token"], interval="FIVE_MINUTE", days=days)
+    df = fetch_angel_candles_chunked(cfg["exch_spot"], cfg["token"], interval="FIVE_MINUTE", total_days=days)
     if df.empty or len(df) < 30:
-        return {"index": index_name, "trades": 0, "wins": 0, "losses": 0, "be": 0, "win_rate": 0.0, "gross_pnl": 0.0, "charges": 0.0, "net_pnl": 0.0}
+        return {
+            "index": index_name, "trades": 0, "wins": 0, "losses": 0, "be": 0,
+            "win_rate": 0.0, "gross_pnl": 0.0, "charges": 0.0, "net_pnl": 0.0,
+            "raw_trades": [],
+        }
 
     df["RSI"] = calc_rsi(df["Close"], 14)
     df["EMA_9"] = df["Close"].ewm(span=9, adjust=False).mean()
@@ -101,32 +133,32 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
 
             if open_trade:
                 if open_trade["side"] == "CE":
-                    fav_move = (curr_high - open_trade["entry"]) * 0.52
-                    adv_move = (curr_low - open_trade["entry"]) * 0.52
+                    fav_move = (curr_high - open_trade["entry"]) * DELTA_EST
+                    adv_move = (curr_low - open_trade["entry"]) * DELTA_EST
                 else:
-                    fav_move = (open_trade["entry"] - curr_low) * 0.52
-                    adv_move = (open_trade["entry"] - curr_high) * 0.52
+                    fav_move = (open_trade["entry"] - curr_low) * DELTA_EST
+                    adv_move = (open_trade["entry"] - curr_high) * DELTA_EST
 
                 curr_sl_pts = be_buffer_pts if open_trade["be_active"] else -sl_pts
 
                 if adv_move <= curr_sl_pts:
                     if open_trade["be_active"]:
-                        trades.append({"date": date_str, "side": open_trade["side"], "result": "BE", "pnl": BE_BUFFER_RS})
+                        trades.append({"date": date_str, "index": index_name, "side": open_trade["side"], "result": "BE", "pnl": BE_BUFFER_RS})
                     else:
-                        trades.append({"date": date_str, "side": open_trade["side"], "result": "LOSS", "pnl": -SL_RS})
+                        trades.append({"date": date_str, "index": index_name, "side": open_trade["side"], "result": "LOSS", "pnl": -SL_RS})
                     open_trade = None
                     last_exit_idx = i
                 elif fav_move >= target_pts:
-                    trades.append({"date": date_str, "side": open_trade["side"], "result": "WIN", "pnl": TARGET_RS})
+                    trades.append({"date": date_str, "index": index_name, "side": open_trade["side"], "result": "WIN", "pnl": TARGET_RS})
                     open_trade = None
                     last_exit_idx = i
                 elif ENABLE_TRAILING_BE and not open_trade["be_active"] and fav_move >= be_trigger_pts:
                     open_trade["be_active"] = True
                 elif i == len(day_df) - 1:
                     close_move = (curr_price - open_trade["entry"]) if open_trade["side"] == "CE" else (open_trade["entry"] - curr_price)
-                    pnl = round(close_move * 0.52 * lot, 2)
+                    pnl = round(close_move * DELTA_EST * lot, 2)
                     res_lbl = "WIN" if pnl > 0 else ("BE" if pnl == 0 else "LOSS")
-                    trades.append({"date": date_str, "side": open_trade["side"], "result": res_lbl, "pnl": pnl})
+                    trades.append({"date": date_str, "index": index_name, "side": open_trade["side"], "result": res_lbl, "pnl": pnl})
                     open_trade = None
                     last_exit_idx = i
                 continue
@@ -181,16 +213,18 @@ def run_backtest(index_name, days=BACKTEST_DAYS, max_trades_day=MAX_TRADES_PER_D
         "gross_pnl": gross_pnl,
         "charges": charges,
         "net_pnl": net_pnl,
+        "raw_trades": trades,
     }
 
 
 def main():
     lines = [
-        f"📊 *Setup 4.1 Backtest ({BACKTEST_DAYS} Days)*",
+        f"📊 *Setup 4.1 — 1 Year Backtest ({BACKTEST_DAYS} Days)*",
         f"Rules: NIFTY+SENSEX | ADX>={int(MIN_ADX)} | BE @₹{int(BE_TRIGGER_RS)} (+₹{int(BE_BUFFER_RS)}) | 9:45 AM | TGT ₹{int(TARGET_RS)}\n",
     ]
     g_trades = g_wins = g_be = 0
     g_gross = g_charges = g_net = 0.0
+    all_trades = []
 
     for idx in TOP_INDICES:
         res = run_backtest(idx)
@@ -200,6 +234,7 @@ def main():
         g_gross += res["gross_pnl"]
         g_charges += res["charges"]
         g_net += res["net_pnl"]
+        all_trades.extend(res["raw_trades"])
         lines.append(
             f"*{idx}*: {res['trades']} trades | W:{res['wins']} L:{res['losses']} BE:{res['be']} | "
             f"WR: *{res['win_rate']}%*\n"
@@ -208,10 +243,43 @@ def main():
 
     overall_wr = round((g_wins / g_trades) * 100, 1) if g_trades > 0 else 0.0
     lines.append(
-        f"\n*TOTAL*: {g_trades} trades | BE:{g_be} | WR: *{overall_wr}%*\n"
+        f"\n*TOTAL (1 Yr)*: {g_trades} trades | BE:{g_be} | WR: *{overall_wr}%*\n"
         f"Gross: ₹{g_gross:,.0f} | Chg: -₹{g_charges:,.0f}\n"
         f"*NET P&L: ₹{g_net:,.0f}*"
     )
+
+    # Daily P&L & Drawdown Analysis
+    if all_trades:
+        t_df = pd.DataFrame(all_trades)
+        t_df["net_pnl"] = t_df["pnl"] - EST_CHARGE_PER_TRADE
+        daily = t_df.groupby("date").agg(
+            trades=("pnl", "count"),
+            net_pnl=("net_pnl", "sum"),
+        ).reset_index().sort_values("date")
+
+        daily["cum_pnl"] = daily["net_pnl"].cumsum()
+        daily["peak"] = daily["cum_pnl"].cummax()
+        daily["drawdown"] = daily["cum_pnl"] - daily["peak"]
+
+        prof_days = int((daily["net_pnl"] > 0).sum())
+        loss_days = int((daily["net_pnl"] < 0).sum())
+        best_row = daily.loc[daily["net_pnl"].idxmax()]
+        worst_row = daily.loc[daily["net_pnl"].idxmin()]
+        max_dd = float(daily["drawdown"].min())
+        avg_trades_day = round(float(daily["trades"].mean()), 1)
+
+        lines.append(
+            f"\n📅 *Daily Summary ({len(daily)} Active Days)*\n"
+            f"Avg Trades/Day: *{avg_trades_day}*\n"
+            f"Green Days: *{prof_days}* | Red Days: *{loss_days}*\n"
+            f"Best Day: *{best_row['date']}* (+₹{best_row['net_pnl']:,.0f})\n"
+            f"Worst Day: *{worst_row['date']}* (₹{worst_row['net_pnl']:,.0f})\n"
+            f"Max Drawdown: *₹{max_dd:,.0f}*\n"
+            f"\n*Last 10 Days (Net P&L):*"
+        )
+        for _, r in daily.tail(10).iterrows():
+            lines.append(f"`{r['date']}` | {int(r['trades'])} trd | *₹{r['net_pnl']:+,.0f}*")
+
     report = "\n".join(lines)
     print(report)
 
